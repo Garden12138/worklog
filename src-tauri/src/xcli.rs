@@ -290,7 +290,7 @@ pub fn build_report_goal(
         format!("{period_start} 至 {period_end}")
     };
     let base = format!(
-        "根据输入工作项生成{name}（{range_desc}），包含完成事项、阻碍和下周计划。依据已有事实，按指定 Schema 输出中文内容。缺失信息如实表达，不编造不存在的事实。"
+        "根据输入工作项生成{name}（{range_desc}），包含完成事项、阻碍和下周计划。依据已有事实，按指定 Schema 输出中文内容。缺失信息如实表达，不编造不存在的事实。若输出包含 Markdown 表格，表头分隔行每列请至少使用 3 个连字符（如 `---`、`---:`、`:---`）。"
     );
     if let Some(template) = template_content {
         let trimmed = template.trim();

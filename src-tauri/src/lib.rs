@@ -17,9 +17,10 @@ use reports::ActiveGenerations;
 use secrets::SecretStore;
 use std::collections::HashSet;
 use std::sync::Arc;
-use tauri::menu::{Menu, MenuItem};
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 use tokio::sync::{Mutex, Notify};
 
 pub struct AppState {
@@ -72,14 +73,27 @@ pub fn run() {
                 scheduler_notify,
             });
 
-            let show = MenuItem::with_id(app, "show", "打开 Worklog", true, None::<&str>)?;
+            let show = MenuItem::with_id(app, "show", "打开 萃纪 · Distill", true, None::<&str>)?;
+            let quick_capture =
+                MenuItem::with_id(app, "quick_capture", "快速记一笔", true, None::<&str>)?;
+            let run_capture =
+                MenuItem::with_id(app, "run_capture", "立即采集今日动态", true, None::<&str>)?;
+            let sep = PredefinedMenuItem::separator(app)?;
             let quit = MenuItem::with_id(app, "quit", "彻底退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &quit])?;
+            let menu = Menu::with_items(app, &[&show, &quick_capture, &run_capture, &sep, &quit])?;
             let mut tray = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("Worklog")
+                .tooltip("萃纪 · Distill")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show_main(app),
+                    "quick_capture" => {
+                        show_main(app);
+                        let _ = app.emit("tray:quick-capture", ());
+                    }
+                    "run_capture" => {
+                        show_main(app);
+                        let _ = app.emit("tray:run-capture", ());
+                    }
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -93,7 +107,13 @@ pub fn run() {
                         show_main(tray.app_handle());
                     }
                 });
-            if let Some(icon) = app.default_window_icon() {
+            if let Ok(tray_icon) = Image::from_bytes(include_bytes!("../icons/tray-icon.png")) {
+                tray = tray.icon(tray_icon);
+                #[cfg(target_os = "macos")]
+                {
+                    tray = tray.icon_as_template(true);
+                }
+            } else if let Some(icon) = app.default_window_icon() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;
@@ -107,8 +127,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::list_work_logs,
+            commands::list_work_log_projects,
             commands::list_work_logs_by_date,
             commands::get_month_work_log_dates,
+            commands::get_month_work_log_activity,
             commands::get_work_report_summary,
             commands::create_work_log,
             commands::update_work_log,
@@ -120,7 +142,9 @@ pub fn run() {
             commands::delete_template,
             commands::import_template_example,
             commands::optimize_template,
+            commands::preview_template_sample,
             commands::list_reports,
+            commands::list_sent_report_ids,
             commands::update_report,
             commands::delete_report,
             commands::optimize_report,
@@ -135,6 +159,12 @@ pub fn run() {
             commands::send_report_email,
             commands::get_llm_setting,
             commands::list_llm_settings,
+            commands::list_llm_feature_bindings,
+            commands::update_llm_feature_binding,
+            commands::reset_llm_feature_bindings,
+            commands::apply_recommended_llm_bindings,
+            commands::benchmark_and_recommend_llm_bindings,
+            commands::list_provider_models,
             commands::test_xcli_connection,
             commands::create_llm_setting,
             commands::update_llm_setting,
@@ -165,5 +195,5 @@ pub fn run() {
             commands::import_legacy_database,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Worklog");
+        .expect("error while running Distill");
 }

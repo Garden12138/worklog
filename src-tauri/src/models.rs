@@ -136,6 +136,7 @@ pub struct LlmSettingRow {
     pub api_key: Option<String>,
     pub extra_headers: Option<String>,
     pub timeout_seconds: i64,
+    pub note: String,
     pub is_active: bool,
     pub created_at: String,
     pub updated_at: String,
@@ -150,6 +151,7 @@ pub struct LlmSetting {
     pub api_key: Option<String>,
     pub extra_headers: BTreeMap<String, String>,
     pub timeout_seconds: i64,
+    pub note: String,
     pub is_active: bool,
     pub created_at: String,
     pub updated_at: String,
@@ -164,6 +166,62 @@ pub struct LlmSettingInput {
     #[serde(default)]
     pub extra_headers: BTreeMap<String, String>,
     pub timeout_seconds: Option<i64>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProviderModelListInput {
+    pub setting_id: Option<i64>,
+    pub provider: String,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderModelOption {
+    pub id: String,
+    pub tag: String,
+    pub is_free: bool,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct LlmFeatureBinding {
+    pub feature_key: String,
+    pub llm_setting_id: Option<i64>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LlmFeatureBindingInput {
+    pub feature_key: String,
+    pub llm_setting_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LlmModelBenchmarkItem {
+    pub setting_id: i64,
+    pub provider: String,
+    pub model: String,
+    pub available: bool,
+    pub json_ok: bool,
+    pub json_latency_ms: Option<u64>,
+    pub json_error: Option<String>,
+    pub report_ok: bool,
+    pub report_latency_ms: Option<u64>,
+    pub report_error: Option<String>,
+    pub format_score: i32,
+    pub overall_score: i32,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LlmBenchmarkRecommendationResponse {
+    pub results: Vec<LlmModelBenchmarkItem>,
+    pub bindings: Vec<LlmFeatureBinding>,
+    pub tested_count: usize,
+    pub available_count: usize,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -615,4 +673,22 @@ pub struct WorkReportSummary {
     pub agent_sessions: i64,
     pub agent_total_hours: f64,
     pub agent_stats: Vec<AgentSessionStat>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonthWorkLogActivity {
+    pub date: String,
+    pub count: i64,
+    pub total_hours: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TemplatePreviewInput {
+    pub template_type: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TemplatePreviewResponse {
+    pub rendered_markdown: String,
 }

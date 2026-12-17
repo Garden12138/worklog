@@ -1,6 +1,6 @@
 use crate::db::now_string;
 use crate::error::{AppError, AppResult};
-use crate::llm::{active_config, fill_template, generate_report};
+use crate::llm::{config_for_feature, fill_template, generate_report};
 use crate::models::{GenerateResponse, Report, ReportGenerateInput, ReportRow, Template, WorkLog};
 use crate::secrets::SecretStore;
 use crate::templates::{
@@ -172,7 +172,7 @@ async fn generate_inner(
         .bind(period_end)
         .fetch_all(pool)
         .await?;
-        let config = active_config(pool, secrets).await?;
+        let config = config_for_feature(pool, secrets, report_type).await?;
 
         let base_title = if period_start == period_end {
             format!("{} {}", period_start, report_title(report_type))

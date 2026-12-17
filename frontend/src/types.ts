@@ -115,9 +115,55 @@ export interface LlmSetting {
   api_key?: string | null;
   extra_headers: Record<string, string>;
   timeout_seconds: number;
+  note?: string;
   is_active?: boolean;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface ProviderModelOption {
+  id: string;
+  tag: string;
+  is_free: boolean;
+}
+
+export type LlmFeatureKey =
+  | "daily_capture"
+  | "chat_modify_log"
+  | "daily_report"
+  | "weekly_report"
+  | "monthly_report"
+  | "performance_review"
+  | "optimize_report"
+  | "template_ai";
+
+export interface LlmFeatureBinding {
+  feature_key: LlmFeatureKey;
+  llm_setting_id: number | null;
+  updated_at: string;
+}
+
+export interface LlmModelBenchmarkItem {
+  setting_id: number;
+  provider: Provider;
+  model: string;
+  available: boolean;
+  json_ok: boolean;
+  json_latency_ms?: number | null;
+  json_error?: string | null;
+  report_ok: boolean;
+  report_latency_ms?: number | null;
+  report_error?: string | null;
+  format_score: number;
+  overall_score: number;
+  summary: string;
+}
+
+export interface LlmBenchmarkRecommendationResponse {
+  results: LlmModelBenchmarkItem[];
+  bindings: LlmFeatureBinding[];
+  tested_count: number;
+  available_count: number;
 }
 
 export interface EmailSetting {
@@ -327,3 +373,16 @@ export interface WorkReportSummary {
   agent_total_hours?: number;
   agent_stats?: AgentSessionStat[];
 }
+
+export interface MonthWorkLogActivity {
+  date: string;
+  count: number;
+  total_hours: number;
+}
+
+export interface TemplatePreviewResponse {
+  rendered_markdown: string;
+}
+
+export type ThemePreference = "system" | "light" | "dark";
+export type ResolvedTheme = "light" | "dark";

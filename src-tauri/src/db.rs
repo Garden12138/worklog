@@ -224,6 +224,20 @@ async fn ensure_legacy_columns(pool: &SqlitePool) -> AppResult<()> {
             .execute(pool)
             .await?;
     }
+    if !llm_columns.is_empty() && !llm_columns.contains("note") {
+        sqlx::query("ALTER TABLE llm_settings ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+            .execute(pool)
+            .await?;
+    }
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS llm_feature_bindings (
+            feature_key TEXT PRIMARY KEY,
+            llm_setting_id INTEGER REFERENCES llm_settings(id) ON DELETE SET NULL,
+            updated_at TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
     let schedule_columns = table_columns(pool, "report_schedules").await?;
     if !schedule_columns.is_empty() && !schedule_columns.contains("template_id") {
         sqlx::query("ALTER TABLE report_schedules ADD COLUMN template_id INTEGER")

@@ -1,0 +1,172 @@
+/* ============================================================================
+   Distill (萃纪) Design System Tokens — Light & Dark Modes
+   Aesthetic: Calm Linear precision meets refined Craft document warmth.
+   ============================================================================ */
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Surfaces */
+  --bg-app: #f6f7fa;
+  --bg-sidebar: #eff2f7;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #f3f5f9;
+  --bg-muted: #eaeef5;
+  --bg-hover: rgba(15, 23, 42, 0.045);
+  --bg-active: rgba(47, 92, 224, 0.1);
+  --bg-backdrop: rgba(15, 23, 42, 0.36);
+
+  /* Borders */
+  --border: #e3e7f0;
+  --border-subtle: #edf0f6;
+  --border-strong: #cdd5e3;
+
+  /* Typography */
+  --text-primary: #111827;
+  --text-secondary: #475467;
+  --text-muted: #667085;
+  --text-faint: #98a2b3;
+  --text-inverse: #ffffff;
+
+  /* Brand Accent (Cobalt Indigo) */
+  --accent: #2f5ce0;
+  --accent-hover: #2349ba;
+  --accent-soft: rgba(47, 92, 224, 0.09);
+  --accent-soft-strong: rgba(47, 92, 224, 0.16);
+  --accent-border: rgba(47, 92, 224, 0.26);
+  --accent-text: #2247b5;
+
+  /* Semantic States */
+  --success: #15803d;
+  --success-soft: rgba(21, 128, 61, 0.1);
+  --success-border: rgba(21, 128, 61, 0.24);
+
+  --warning: #b45309;
+  --warning-soft: rgba(180, 83, 9, 0.1);
+  --warning-border: rgba(180, 83, 9, 0.24);
+
+  --danger: #dc2626;
+  --danger-hover: #b91c1c;
+  --danger-soft: rgba(220, 38, 38, 0.09);
+  --danger-border: rgba(220, 38, 38, 0.24);
+
+  --purple: #6d28d9;
+  --purple-soft: rgba(109, 40, 217, 0.1);
+  --purple-border: rgba(109, 40, 217, 0.22);
+
+  /* Calendar Heatmap */
+  --heat-0: #eef1f6;
+  --heat-1: #dbe6ff;
+  --heat-2: #a5c0ff;
+  --heat-3: #5b85f5;
+  --heat-4: #2f5ce0;
+
+  /* Diff Colors */
+  --diff-add-bg: rgba(22, 163, 74, 0.11);
+  --diff-add-text: #14532d;
+  --diff-del-bg: rgba(220, 38, 38, 0.1);
+  --diff-del-text: #7f1d1d;
+
+  /* Elevation */
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-sm: 0 2px 6px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.03);
+  --shadow-md: 0 10px 28px rgba(15, 23, 42, 0.09), 0 2px 8px rgba(15, 23, 42, 0.04);
+  --shadow-lg: 0 22px 54px rgba(15, 23, 42, 0.18), 0 4px 14px rgba(15, 23, 42, 0.08);
+
+  /* Layout & Metrics */
+  --sidebar-width: 224px;
+  --topbar-height: 48px;
+  --control-height: 36px;
+  --control-height-sm: 32px;
+
+  /* Radii */
+  --r-xs: 6px;
+  --r-sm: 8px;
+  --r-md: 11px;
+  --r-lg: 14px;
+  --r-xl: 18px;
+  --r-pill: 999px;
+
+  /* Typography */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Motion */
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --bg-app: #0e1015;
+  --bg-sidebar: #13161d;
+  --bg-surface: #171b24;
+  --bg-elevated: #1e2330;
+  --bg-subtle: #1b202b;
+  --bg-muted: #222836;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: rgba(91, 133, 255, 0.16);
+  --bg-backdrop: rgba(4, 6, 12, 0.68);
+
+  /* Borders */
+  --border: #252c3a;
+  --border-subtle: #1f2532;
+  --border-strong: #364055;
+
+  /* Typography */
+  --text-primary: #eef2f8;
+  --text-secondary: #b6c0d2;
+  --text-muted: #8895ab;
+  --text-faint: #6e7d96;
+  --text-inverse: #ffffff;
+
+  /* Brand Accent */
+  --accent: #5b85ff;
+  --accent-hover: #7498ff;
+  --accent-soft: rgba(91, 133, 255, 0.14);
+  --accent-soft-strong: rgba(91, 133, 255, 0.24);
+  --accent-border: rgba(91, 133, 255, 0.34);
+  --accent-text: #8dadff;
+
+  /* Semantic States */
+  --success: #34d399;
+  --success-soft: rgba(52, 211, 153, 0.13);
+  --success-border: rgba(52, 211, 153, 0.28);
+
+  --warning: #fbbf24;
+  --warning-soft: rgba(251, 191, 36, 0.13);
+  --warning-border: rgba(251, 191, 36, 0.28);
+
+  --danger: #f87171;
+  --danger-hover: #ef4444;
+  --danger-soft: rgba(248, 113, 113, 0.14);
+  --danger-border: rgba(248, 113, 113, 0.3);
+
+  --purple: #a78bfa;
+  --purple-soft: rgba(167, 139, 250, 0.14);
+  --purple-border: rgba(167, 139, 250, 0.28);
+
+  /* Calendar Heatmap */
+  --heat-0: #1e2431;
+  --heat-1: #1e315c;
+  --heat-2: #28478d;
+  --heat-3: #3b67cc;
+  --heat-4: #5b85ff;
+
+  /* Diff Colors */
+  --diff-add-bg: rgba(52, 211, 153, 0.14);
+  --diff-add-text: #a7f3d0;
+  --diff-del-bg: rgba(248, 113, 113, 0.15);
+  --diff-del-text: #fecaca;
+
+  /* Elevation */
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.42);
+  --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.62);
+}

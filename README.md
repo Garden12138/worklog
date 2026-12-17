@@ -1,29 +1,24 @@
-# Worklog Desktop
+# 萃纪 · Distill (Desktop)
+
+> 原 Worklog 桌面端全面品牌与体验升级版本：把日常 Git 提交、AI Agent 会话与随手记录，在本地安全凝练成清晰可交付的日报、周报、月报与绩效考核表。
 
 ## xcli Model Gateway
 
-在 LLM 设置中选择 `xcli 本机网关`，填写已启动网关的 `/v1` 地址、模型别名和为 Worklog 单独签发的应用 Token。默认地址为 `http://127.0.0.1:18741/v1`，端口可修改；只允许明确的本机 IP，不使用原生 Agent CLI 会员凭据。
+在「系统设置 → AI 模型」中选择 `xcli v2 本机编排`，填写本机 `xcli` 路径或保持默认（依次从 `XCLI_PATH`、`PATH`、`~/.local/bin` 解析）；也支持 OpenAI、NVIDIA、OpenRouter、MiniMax、阿里云百炼等 OpenAI-compatible 服务商。
 
-保存后可点击“检查已保存网关（不调用模型）”，读取授权模型目录及实际上游推理位置，不发起生成请求。网关位于本机不代表推理位于本机；`remote/unknown` 路由需要该 Token 在网关侧具备相应权限。日报、周报与模板继续使用原有业务 Prompt；缺少模型、Token 失效、配额或连接错误会明确失败，不自动换供应商。其他服务商配置和无模型配置时的原有回退继续保留。
+萃纪 · Distill 是使用 Tauri 2、Rust、React 和 SQLite 构建的本地桌面工作记忆与智能汇报应用。安装后不需要 Python、Node.js 或后台 HTTP 服务，支持**浅色 / 深色 / 跟随系统**三态外观与 macOS 原生无边框融合标题栏。
 
-Worklog 2.0 是使用 Tauri 2、Rust、React 和 SQLite 构建的本地桌面工作记录与报告应用。安装后不需要 Python、Node.js 或后台 HTTP 服务。
+## 核心能力
 
-## 功能
+- **概览工作台**：交互式月度热力日历、本周工时趋势与自定义周目标、项目投入分布（点击直达筛选）、Git 提交分类及 Codex/Cursor 会话时长明细。
+- **每日记录时间轴**：顶部一行快记（`⌘N`）、关键词/项目/来源组合筛选、一键就地采集今日动态与展开原始证据、右侧抽屉完整编辑（含项目名自动补全）及自然语言 AI 对话批量改记录。
+- **报告草稿写作台**：日报、周报、月报与绩效考核表生成，支持**编辑 / 分屏实时预览 / 预览**三态写作、轻量 Markdown 工具条、防抖自动保存、AI 润色 Diff 对比、DOCX 导出与邮件投递追踪。
+- **模板工作室**：Markdown + Jinja 模板管理、可用变量一键插入、Rust 模板引擎真实示例渲染预览，以及从公司现有报告示例一键提炼模板。
+- **桌面原生效率**：全局快捷命令面板（`⌘K` / `Ctrl+K`）、单色自适应系统托盘（支持托盘菜单「快速记一笔」「立即采集今日动态」）、定时报告自动生成与可选投递。
 
-- 每日工作记录、分页浏览、自然语言对话修改记录与项目/工时/优先级管理。
-- 周报、月报和绩效考核表草稿生成、编辑、AI 优化及 DOCX 导出。
-- Markdown + Jinja 风格模板管理，并可使用 LLM 从示例生成或优化模板。
-- OpenAI、NVIDIA、OpenRouter、国内 MiniMax M3 等 OpenAI-compatible LLM Provider。
-- 多 Git 仓库与 Codex/Cursor 完成会话的每日自动采集，可配置北京时间执行时间。
-- SMTP 测试、收件人通讯录、HTML 正文与 DOCX 附件投递。
-- 周报、月报、绩效考核表定时生成及可选自动发送。
-- 关闭主窗口后在系统托盘继续运行，可选择登录电脑后自动启动。
+## 数据兼容与安全
 
-## 数据与安全
-
-数据库保存在操作系统的应用数据目录。第一次启动时会检测旧版项目的 `data/worklog.db` 和 `.env` 中的 `WORKLOG_DATABASE_URL`，验证 SQLite 完整性后复制并迁移；旧数据库不会被修改。未自动发现时，可在“系统设置 → 本地运行”中手动选择数据库。
-
-LLM API Key 和 SMTP 密码会从旧数据库迁移到 macOS Keychain 或 Windows Credential Manager，读取接口只返回脱敏值。
+为保障老用户从旧版 Worklog 平滑升级，底层应用标识（`com.garden12138.worklog`）、本地 SQLite 数据库路径（`worklog.db`）与 macOS Keychain / Windows Credential Manager 密钥服务名保持完全兼容，升级后原有工作记录、模板、报告与密钥**零丢失**。未自动发现历史库时，仍可在「系统设置 → 通用与数据」手动导入旧版数据库。
 
 每日自动采集只保存 Git 提交信息以及 Agent 会话的完成摘要、项目路径映射和变更统计，不保存提示词、推理、工具输出或完整对话。启用 AI 汇总后，这些最小化证据会发送给当前启用的 LLM，单日最多 64 KiB。
 

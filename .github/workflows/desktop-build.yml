@@ -138,7 +138,7 @@ jobs:
               "$RELEASE_TAG"
               "${release_files[@]}"
               --verify-tag
-              --title "Worklog $RELEASE_TAG"
+              --title "Distill $RELEASE_TAG"
             )
             if [[ -s release_notes.txt ]]; then
               release_args+=(--notes-file release_notes.txt)

@@ -96,7 +96,7 @@ pub async fn deliver_report(
         .map(|item| item.email.clone())
         .collect::<Vec<_>>();
     let filename = format!(
-        "worklog-{}-{}-{}.docx",
+        "distill-{}-{}-{}.docx",
         report.report_type, report.period_start, report.period_end
     );
     let send_result = send_email(
@@ -141,8 +141,8 @@ pub async fn send_test_email(
         setting,
         password,
         &[recipient],
-        "Worklog SMTP 测试邮件",
-        "这是一封来自 Worklog 的 SMTP 测试邮件。",
+        "萃纪 · Distill SMTP 测试邮件",
+        "这是一封来自 萃纪 · Distill 的 SMTP 测试邮件。",
         None,
     )
     .await

@@ -12,9 +12,15 @@ import type {
   EmailSetting,
   GenerateResponse,
   GenerationTaskStatus,
+  LlmBenchmarkRecommendationResponse,
+  LlmFeatureBinding,
+  LlmFeatureKey,
   LlmSetting,
   MigrationResult,
+  MonthWorkLogActivity,
   PaginatedWorkLogs,
+  Provider,
+  ProviderModelOption,
   Recipient,
   Report,
   ReportEmailDelivery,
@@ -24,6 +30,7 @@ import type {
   Template,
   TemplateImportExampleResponse,
   TemplateOptimizeResponse,
+  TemplatePreviewResponse,
   WorkLog,
   ChatMessage,
   WorkLogDialogueResponse,
@@ -50,12 +57,25 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
 }
 
 export const api = {
-  listWorkLogs: (page = 1, pageSize = 10) =>
-    call<PaginatedWorkLogs>("list_work_logs", { page, pageSize }),
+  listWorkLogs: (
+    page = 1,
+    pageSize = 20,
+    filters?: { search?: string; project?: string; origin?: string }
+  ) =>
+    call<PaginatedWorkLogs>("list_work_logs", {
+      page,
+      pageSize,
+      search: filters?.search?.trim() || null,
+      project: filters?.project?.trim() || null,
+      origin: filters?.origin && filters.origin !== "all" ? filters.origin : null
+    }),
+  listWorkLogProjects: () => call<string[]>("list_work_log_projects"),
   listWorkLogsByDate: (date: string) =>
     call<WorkLog[]>("list_work_logs_by_date", { date }),
   getMonthWorkLogDates: (month: string) =>
     call<string[]>("get_month_work_log_dates", { month }),
+  getMonthWorkLogActivity: (month: string) =>
+    call<MonthWorkLogActivity[]>("get_month_work_log_activity", { month }),
   getWorkReportSummary: (anchorDate?: string) =>
     call<WorkReportSummary>("get_work_report_summary", { anchorDate: anchorDate ?? null }),
   createWorkLog: (payload: Partial<WorkLog>) =>
@@ -78,11 +98,14 @@ export const api = {
     call<TemplateImportExampleResponse>("import_template_example", { payload }),
   optimizeTemplate: (payload: { template_type: ReportType; content: string; optimization_request: string }) =>
     call<TemplateOptimizeResponse>("optimize_template", { payload }),
+  previewTemplateSample: (payload: { template_type: ReportType; content: string }) =>
+    call<TemplatePreviewResponse>("preview_template_sample", { payload }),
   updateTemplate: (id: number, payload: Partial<Template>) =>
     call<Template>("update_template", { id, payload }),
   deleteTemplate: (id: number) => call<void>("delete_template", { id }),
 
   listReports: () => call<Report[]>("list_reports"),
+  listSentReportIds: () => call<number[]>("list_sent_report_ids"),
   listActiveGenerations: () => call<string[]>("list_active_generations"),
   updateReport: (id: number, payload: Partial<Report>) =>
     call<Report>("update_report", { id, payload }),
@@ -110,7 +133,7 @@ export const api = {
   recoverGenerationTask: (taskId: number) => call<GenerationTaskStatus>("recover_generation_task", { taskId }),
   exportReportDocx: async (reportId: number) => {
     const path = await save({
-      defaultPath: `worklog-report-${reportId}.docx`,
+      defaultPath: `distill-report-${reportId}.docx`,
       filters: [{ name: "Word Document", extensions: ["docx"] }]
     });
     if (!path) {
@@ -134,6 +157,20 @@ export const api = {
 
   getLlmSetting: () => call<LlmSetting | null>("get_llm_setting"),
   listLlmSettings: () => call<LlmSetting[]>("list_llm_settings"),
+  listLlmFeatureBindings: () => call<LlmFeatureBinding[]>("list_llm_feature_bindings"),
+  updateLlmFeatureBinding: (payload: { feature_key: LlmFeatureKey; llm_setting_id: number | null }) =>
+    call<LlmFeatureBinding>("update_llm_feature_binding", { payload }),
+  resetLlmFeatureBindings: () => call<LlmFeatureBinding[]>("reset_llm_feature_bindings"),
+  applyRecommendedLlmBindings: () => call<LlmFeatureBinding[]>("apply_recommended_llm_bindings"),
+  benchmarkAndRecommendLlmBindings: () =>
+    call<LlmBenchmarkRecommendationResponse>("benchmark_and_recommend_llm_bindings"),
+  listProviderModels: (payload: {
+    setting_id?: number;
+    provider: Provider;
+    base_url?: string;
+    api_key?: string;
+    extra_headers?: Record<string, string>;
+  }) => call<ProviderModelOption[]>("list_provider_models", { payload }),
   testXcliConnection: (id: number) => call<XcliConnectionInfo>("test_xcli_connection", { id }),
   createLlmSetting: (payload: LlmSetting) =>
     call<LlmSetting>("create_llm_setting", { payload }),

@@ -438,7 +438,7 @@ pub async fn run_capture(
     }
 
     let evidence_text = evidence_prompt(&evidence);
-    let config = llm::active_config(pool, secrets).await?;
+    let config = llm::config_for_feature(pool, secrets, "daily_capture").await?;
     let (summary, used_llm, fallback_error) =
         match llm::summarize_daily_activity(config.as_ref(), &date.to_string(), &evidence_text)
             .await

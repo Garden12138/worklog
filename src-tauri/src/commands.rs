@@ -6,7 +6,7 @@ use crate::mail;
 use crate::models::*;
 use crate::reports;
 use crate::secrets::{email_secret_key, is_masked, llm_secret_key, mask_secret};
-use crate::templates::validate_template;
+use crate::templates::{build_context, render_template, validate_template};
 use crate::AppState;
 use chrono::{Datelike, Utc};
 use chrono_tz::Asia::Shanghai;
@@ -38,20 +38,111 @@ pub async fn list_work_logs(
     state: State<'_, AppState>,
     page: Option<i64>,
     page_size: Option<i64>,
+    search: Option<String>,
+    project: Option<String>,
+    origin: Option<String>,
 ) -> AppResult<PaginatedWorkLogs> {
     let page = page.unwrap_or(1).max(1);
     let page_size = page_size.unwrap_or(10).clamp(1, 100);
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_logs")
-        .fetch_one(&state.db.pool)
-        .await?;
-    let items = sqlx::query_as::<_, WorkLog>(
-        "SELECT id, work_date, start_date, end_date, project, task, progress, result, blockers, hours, priority, notes, origin, auto_capture_date, manually_edited, git_commit_count, agent_session_count, pending_evidence_count, created_at, updated_at \
-         FROM work_logs ORDER BY start_date DESC, end_date DESC, id DESC LIMIT ? OFFSET ?",
+    query_work_logs_filtered(
+        &state.db.pool,
+        page,
+        page_size,
+        search.as_deref(),
+        project.as_deref(),
+        origin.as_deref(),
     )
-    .bind(page_size)
-    .bind((page - 1) * page_size)
-    .fetch_all(&state.db.pool)
-    .await?;
+    .await
+}
+
+async fn query_work_logs_filtered(
+    pool: &sqlx::SqlitePool,
+    page: i64,
+    page_size: i64,
+    search: Option<&str>,
+    project: Option<&str>,
+    origin: Option<&str>,
+) -> AppResult<PaginatedWorkLogs> {
+    let search_clean = search.map(str::trim).filter(|value| !value.is_empty());
+    let project_clean = project.map(str::trim).filter(|value| !value.is_empty());
+    let origin_clean = origin
+        .map(str::trim)
+        .filter(|value| *value == "auto" || *value == "manual");
+
+    let mut count_qb = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM work_logs");
+    let mut has_where = false;
+    let push_where = |qb: &mut QueryBuilder<Sqlite>, has_where: &mut bool| {
+        if *has_where {
+            qb.push(" AND ");
+        } else {
+            qb.push(" WHERE ");
+            *has_where = true;
+        }
+    };
+
+    if let Some(q) = search_clean {
+        let pattern = format!("%{q}%");
+        push_where(&mut count_qb, &mut has_where);
+        count_qb
+            .push("(project LIKE ")
+            .push_bind(pattern.clone())
+            .push(" OR task LIKE ")
+            .push_bind(pattern.clone())
+            .push(" OR progress LIKE ")
+            .push_bind(pattern.clone())
+            .push(" OR COALESCE(result, '') LIKE ")
+            .push_bind(pattern.clone())
+            .push(" OR COALESCE(notes, '') LIKE ")
+            .push_bind(pattern)
+            .push(")");
+    }
+    if let Some(proj) = project_clean {
+        push_where(&mut count_qb, &mut has_where);
+        count_qb.push("project = ").push_bind(proj);
+    }
+    if let Some(orig) = origin_clean {
+        push_where(&mut count_qb, &mut has_where);
+        count_qb.push("origin = ").push_bind(orig);
+    }
+
+    let total: i64 = count_qb.build_query_scalar().fetch_one(pool).await?;
+
+    let mut items_qb = QueryBuilder::<Sqlite>::new(
+        "SELECT id, work_date, start_date, end_date, project, task, progress, result, blockers, hours, priority, notes, origin, auto_capture_date, manually_edited, git_commit_count, agent_session_count, pending_evidence_count, created_at, updated_at FROM work_logs",
+    );
+    let mut items_has_where = false;
+    if let Some(q) = search_clean {
+        let pattern = format!("%{q}%");
+        push_where(&mut items_qb, &mut items_has_where);
+        items_qb
+            .push("(project LIKE ")
+            .push_bind(pattern.clone())
+            .push(" OR task LIKE ")
+            .push_bind(pattern.clone())
+            .push(" OR progress LIKE ")
+            .push_bind(pattern.clone())
+            .push(" OR COALESCE(result, '') LIKE ")
+            .push_bind(pattern.clone())
+            .push(" OR COALESCE(notes, '') LIKE ")
+            .push_bind(pattern)
+            .push(")");
+    }
+    if let Some(proj) = project_clean {
+        push_where(&mut items_qb, &mut items_has_where);
+        items_qb.push("project = ").push_bind(proj);
+    }
+    if let Some(orig) = origin_clean {
+        push_where(&mut items_qb, &mut items_has_where);
+        items_qb.push("origin = ").push_bind(orig);
+    }
+    items_qb
+        .push(" ORDER BY start_date DESC, end_date DESC, id DESC LIMIT ")
+        .push_bind(page_size)
+        .push(" OFFSET ")
+        .push_bind((page - 1) * page_size);
+
+    let items: Vec<WorkLog> = items_qb.build_query_as().fetch_all(pool).await?;
+
     Ok(PaginatedWorkLogs {
         items,
         total,
@@ -59,6 +150,108 @@ pub async fn list_work_logs(
         page_size,
         total_pages: ((total + page_size - 1) / page_size).max(1),
     })
+}
+
+#[tauri::command]
+pub async fn list_work_log_projects(state: State<'_, AppState>) -> AppResult<Vec<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT project FROM work_logs WHERE TRIM(project) != '' \
+         GROUP BY project ORDER BY MAX(start_date) DESC, COUNT(*) DESC, project ASC LIMIT 100",
+    )
+    .fetch_all(&state.db.pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| r.0).collect())
+}
+
+#[tauri::command]
+pub async fn get_month_work_log_activity(
+    state: State<'_, AppState>,
+    month: String,
+) -> AppResult<Vec<MonthWorkLogActivity>> {
+    let parts: Vec<&str> = month.split('-').collect();
+    if parts.len() != 2 {
+        return Err(AppError::validation(
+            "month",
+            "month must be formatted as YYYY-MM",
+        ));
+    }
+    let year: i32 = parts[0]
+        .parse()
+        .map_err(|_| AppError::validation("month", "invalid year"))?;
+    let month_num: u32 = parts[1]
+        .parse()
+        .map_err(|_| AppError::validation("month", "invalid month"))?;
+    let first_day = chrono::NaiveDate::from_ymd_opt(year, month_num, 1)
+        .ok_or_else(|| AppError::validation("month", "invalid calendar month"))?;
+    let next_month_first = if month_num == 12 {
+        chrono::NaiveDate::from_ymd_opt(year + 1, 1, 1)
+    } else {
+        chrono::NaiveDate::from_ymd_opt(year, month_num + 1, 1)
+    }
+    .ok_or_else(|| AppError::validation("month", "invalid next month"))?;
+    let last_day = next_month_first - chrono::Duration::days(1);
+    let first_str = first_day.format("%Y-%m-%d").to_string();
+    let last_str = last_day.format("%Y-%m-%d").to_string();
+
+    let logs = sqlx::query_as::<_, WorkLog>(
+        "SELECT id, work_date, start_date, end_date, project, task, progress, result, blockers, hours, priority, notes, origin, auto_capture_date, manually_edited, git_commit_count, agent_session_count, pending_evidence_count, created_at, updated_at \
+         FROM work_logs \
+         WHERE (start_date BETWEEN ? AND ?) \
+            OR (end_date BETWEEN ? AND ?) \
+            OR (work_date BETWEEN ? AND ?) \
+            OR (start_date <= ? AND end_date >= ?)",
+    )
+    .bind(&first_str)
+    .bind(&last_str)
+    .bind(&first_str)
+    .bind(&last_str)
+    .bind(&first_str)
+    .bind(&last_str)
+    .bind(&first_str)
+    .bind(&last_str)
+    .fetch_all(&state.db.pool)
+    .await?;
+
+    let mut result = Vec::new();
+    let mut cursor = first_day;
+    while cursor <= last_day {
+        let day_str = cursor.format("%Y-%m-%d").to_string();
+        let day_logs: Vec<&WorkLog> = logs
+            .iter()
+            .filter(|l| {
+                l.start_date == day_str
+                    || l.end_date == day_str
+                    || l.work_date == day_str
+                    || (day_str >= l.start_date && day_str <= l.end_date)
+            })
+            .collect();
+        if !day_logs.is_empty() {
+            let explicit_sum: f64 = day_logs
+                .iter()
+                .filter_map(|l| l.hours)
+                .filter(|h| *h > 0.0)
+                .sum();
+            let unassigned_count = day_logs
+                .iter()
+                .filter(|l| l.hours.is_none_or(|h| h <= 0.0))
+                .count();
+            let total_hours = if unassigned_count == 0 {
+                explicit_sum
+            } else if explicit_sum > 0.0 {
+                explicit_sum + (unassigned_count as f64 * 2.0)
+            } else {
+                8.0
+            };
+            result.push(MonthWorkLogActivity {
+                date: day_str,
+                count: day_logs.len() as i64,
+                total_hours: (total_hours * 10.0).round() / 10.0,
+            });
+        }
+        cursor += chrono::Duration::days(1);
+    }
+
+    Ok(result)
 }
 
 #[tauri::command]
@@ -528,7 +721,7 @@ pub async fn chat_modify_work_log(
         ));
     }
 
-    let config = llm::active_config(&state.db.pool, &state.secrets).await?;
+    let config = llm::config_for_feature(&state.db.pool, &state.secrets, "chat_modify_log").await?;
     let config = llm::require_config(config.as_ref())?;
 
     let mut target_ids = Vec::new();
@@ -774,7 +967,7 @@ pub async fn import_template_example(
             "Example must contain at least 20 characters",
         ));
     }
-    let config = llm::active_config(&state.db.pool, &state.secrets).await?;
+    let config = llm::config_for_feature(&state.db.pool, &state.secrets, "template_ai").await?;
     let generated = llm::template_from_example(
         config.as_ref(),
         &payload.template_type,
@@ -802,7 +995,7 @@ pub async fn optimize_template(
             "Optimization request is too short",
         ));
     }
-    let config = llm::active_config(&state.db.pool, &state.secrets).await?;
+    let config = llm::config_for_feature(&state.db.pool, &state.secrets, "template_ai").await?;
     let optimized = llm::optimize_template(
         config.as_ref(),
         &payload.template_type,
@@ -819,8 +1012,83 @@ pub async fn optimize_template(
 }
 
 #[tauri::command]
+pub async fn preview_template_sample(
+    payload: TemplatePreviewInput,
+) -> AppResult<TemplatePreviewResponse> {
+    reports::validate_report_type(&payload.template_type)?;
+    let now = now_string();
+    let sample_logs = vec![
+        WorkLog {
+            id: 1,
+            work_date: "2026-12-15".into(),
+            start_date: "2026-12-15".into(),
+            end_date: "2026-12-15".into(),
+            project: "核心工作台".into(),
+            task: "完成数据查询筛选与索引优化".into(),
+            progress: "上线关键字搜索、项目筛选与按日聚合统计接口，响应耗时下降 60%".into(),
+            result: Some("核心列表查询 P95 降至 18ms，已合并至主干".into()),
+            blockers: None,
+            hours: Some(5.5),
+            priority: "high".into(),
+            notes: Some("补充了 6 个边界单元测试".into()),
+            origin: "auto".into(),
+            auto_capture_date: Some("2026-12-15".into()),
+            manually_edited: false,
+            git_commit_count: 4,
+            agent_session_count: 2,
+            pending_evidence_count: 0,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        WorkLog {
+            id: 2,
+            work_date: "2026-12-16".into(),
+            start_date: "2026-12-16".into(),
+            end_date: "2026-12-16".into(),
+            project: "报告引擎".into(),
+            task: "联调自动邮件投递与 DOCX 排版样式".into(),
+            progress: "修复复杂 Markdown 表格导出列宽问题，并完成定时发送冒烟验证".into(),
+            result: Some("周报导出和 SMTP 投递链路稳定可用".into()),
+            blockers: Some("待确认财务部月报模板的字段顺序".into()),
+            hours: Some(4.0),
+            priority: "medium".into(),
+            notes: None,
+            origin: "manual".into(),
+            auto_capture_date: None,
+            manually_edited: false,
+            git_commit_count: 0,
+            agent_session_count: 0,
+            pending_evidence_count: 0,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    ];
+    let sample_ai = "## 本周期核心进展\n\n- **核心工作台**：完成数据筛选与按日聚合统计接口，列表查询 P95 降至 18ms。\n- **报告引擎**：修复 DOCX 表格导出列宽并验证定时邮件投递链路。\n\n## 风险与后续计划\n\n- 待与业务方确认月报模板字段顺序，完成后切换默认模板。".to_string();
+    let context = build_context(
+        &payload.template_type,
+        "2026-12-14",
+        "2026-12-20",
+        &sample_logs,
+        sample_ai,
+        "2026-12-17 18:00".into(),
+    );
+    let rendered_markdown = render_template(&payload.content, &context)?;
+    Ok(TemplatePreviewResponse { rendered_markdown })
+}
+
+#[tauri::command]
 pub async fn list_reports(state: State<'_, AppState>) -> AppResult<Vec<Report>> {
     reports::list_reports(&state.db.pool).await
+}
+
+#[tauri::command]
+pub async fn list_sent_report_ids(state: State<'_, AppState>) -> AppResult<Vec<i64>> {
+    let rows: Vec<(i64,)> = sqlx::query_as(
+        "SELECT DISTINCT report_id FROM report_email_deliveries WHERE status = 'sent'",
+    )
+    .fetch_all(&state.db.pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| r.0).collect())
 }
 
 #[tauri::command]
@@ -883,7 +1151,7 @@ pub async fn optimize_report(
             "Optimization request is too short",
         ));
     }
-    let config = llm::active_config(&state.db.pool, &state.secrets).await?;
+    let config = llm::config_for_feature(&state.db.pool, &state.secrets, "optimize_report").await?;
     let optimized = llm::optimize_report(
         config.as_ref(),
         &report.report_type,
@@ -927,7 +1195,7 @@ pub async fn start_report_generation(
         payload.period_start.as_deref(),
         payload.period_end.as_deref(),
     )?;
-    let config = llm::active_config(&state.db.pool, &state.secrets).await?;
+    let config = llm::config_for_feature(&state.db.pool, &state.secrets, &payload.report_type).await?;
     let is_xcli = config.as_ref().map(|c| c.provider.as_str()) == Some("xcli");
 
     if !is_xcli {
@@ -1228,7 +1496,17 @@ pub async fn cancel_generation_task(
     state: State<'_, AppState>,
     task_id: i64,
 ) -> AppResult<()> {
-    let config = llm::active_config(&state.db.pool, &state.secrets).await?;
+    let report_type = sqlx::query_scalar::<_, String>(
+        "SELECT report_type FROM generation_tasks WHERE id=?",
+    )
+    .bind(task_id)
+    .fetch_optional(&state.db.pool)
+    .await?;
+    let config = if let Some(ref rt) = report_type {
+        llm::config_for_feature(&state.db.pool, &state.secrets, rt).await?
+    } else {
+        llm::active_config(&state.db.pool, &state.secrets).await?
+    };
     let xcli_path = crate::xcli::resolve_xcli_path(config.as_ref());
     crate::xcli::cancel_generation_task(&state.db.pool, &xcli_path, task_id).await?;
     let _ = app.emit(
@@ -1248,7 +1526,17 @@ pub async fn recover_generation_task(
     state: State<'_, AppState>,
     task_id: i64,
 ) -> AppResult<GenerationTaskStatus> {
-    let config = llm::active_config(&state.db.pool, &state.secrets).await?;
+    let report_type = sqlx::query_scalar::<_, String>(
+        "SELECT report_type FROM generation_tasks WHERE id=?",
+    )
+    .bind(task_id)
+    .fetch_optional(&state.db.pool)
+    .await?;
+    let config = if let Some(ref rt) = report_type {
+        llm::config_for_feature(&state.db.pool, &state.secrets, rt).await?
+    } else {
+        llm::active_config(&state.db.pool, &state.secrets).await?
+    };
     let xcli_path = crate::xcli::resolve_xcli_path(config.as_ref());
     crate::xcli::recover_active_task(&state.db.pool, &xcli_path, task_id).await
 }
@@ -1348,6 +1636,7 @@ fn llm_read(row: LlmSettingRow, state: &AppState) -> LlmSetting {
             .and_then(|value| serde_json::from_str(value).ok())
             .unwrap_or_default(),
         timeout_seconds: row.timeout_seconds,
+        note: row.note,
         is_active: row.is_active,
         created_at: row.created_at,
         updated_at: row.updated_at,
@@ -1356,7 +1645,7 @@ fn llm_read(row: LlmSettingRow, state: &AppState) -> LlmSetting {
 
 async fn load_llm_row(state: &AppState, id: i64) -> AppResult<LlmSettingRow> {
     sqlx::query_as::<_, LlmSettingRow>(
-        "SELECT id, provider, base_url, model, api_key, extra_headers, timeout_seconds, is_active, created_at, updated_at FROM llm_settings WHERE id=?",
+        "SELECT id, provider, base_url, model, api_key, extra_headers, timeout_seconds, note, is_active, created_at, updated_at FROM llm_settings WHERE id=?",
     )
     .bind(id)
     .fetch_optional(&state.db.pool)
@@ -1367,7 +1656,7 @@ async fn load_llm_row(state: &AppState, id: i64) -> AppResult<LlmSettingRow> {
 #[tauri::command]
 pub async fn get_llm_setting(state: State<'_, AppState>) -> AppResult<Option<LlmSetting>> {
     let row = sqlx::query_as::<_, LlmSettingRow>(
-        "SELECT id, provider, base_url, model, api_key, extra_headers, timeout_seconds, is_active, created_at, updated_at \
+        "SELECT id, provider, base_url, model, api_key, extra_headers, timeout_seconds, note, is_active, created_at, updated_at \
          FROM llm_settings WHERE is_active=1 ORDER BY id DESC LIMIT 1",
     )
     .fetch_optional(&state.db.pool)
@@ -1378,11 +1667,192 @@ pub async fn get_llm_setting(state: State<'_, AppState>) -> AppResult<Option<Llm
 #[tauri::command]
 pub async fn list_llm_settings(state: State<'_, AppState>) -> AppResult<Vec<LlmSetting>> {
     let rows = sqlx::query_as::<_, LlmSettingRow>(
-        "SELECT id, provider, base_url, model, api_key, extra_headers, timeout_seconds, is_active, created_at, updated_at FROM llm_settings ORDER BY id DESC",
+        "SELECT id, provider, base_url, model, api_key, extra_headers, timeout_seconds, note, is_active, created_at, updated_at FROM llm_settings ORDER BY id DESC",
     )
     .fetch_all(&state.db.pool)
     .await?;
     Ok(rows.into_iter().map(|row| llm_read(row, &state)).collect())
+}
+
+#[tauri::command]
+pub async fn list_llm_feature_bindings(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<LlmFeatureBinding>> {
+    let rows = sqlx::query_as::<_, LlmFeatureBinding>(
+        "SELECT feature_key, llm_setting_id, updated_at FROM llm_feature_bindings",
+    )
+    .fetch_all(&state.db.pool)
+    .await?;
+    let mut by_key = std::collections::HashMap::new();
+    for row in rows {
+        by_key.insert(row.feature_key.clone(), row);
+    }
+    let result = llm::LLM_FEATURE_KEYS
+        .iter()
+        .map(|key| {
+            by_key.remove(*key).unwrap_or_else(|| LlmFeatureBinding {
+                feature_key: (*key).to_string(),
+                llm_setting_id: None,
+                updated_at: String::new(),
+            })
+        })
+        .collect();
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn update_llm_feature_binding(
+    state: State<'_, AppState>,
+    payload: LlmFeatureBindingInput,
+) -> AppResult<LlmFeatureBinding> {
+    llm::validate_feature_key(&payload.feature_key)?;
+    if let Some(setting_id) = payload.llm_setting_id {
+        load_llm_row(&state, setting_id).await?;
+    }
+    let now = now_string();
+    sqlx::query(
+        "INSERT INTO llm_feature_bindings(feature_key, llm_setting_id, updated_at) \
+         VALUES(?, ?, ?) \
+         ON CONFLICT(feature_key) DO UPDATE SET llm_setting_id=excluded.llm_setting_id, updated_at=excluded.updated_at",
+    )
+    .bind(&payload.feature_key)
+    .bind(payload.llm_setting_id)
+    .bind(&now)
+    .execute(&state.db.pool)
+    .await?;
+    Ok(LlmFeatureBinding {
+        feature_key: payload.feature_key,
+        llm_setting_id: payload.llm_setting_id,
+        updated_at: now,
+    })
+}
+
+#[tauri::command]
+pub async fn reset_llm_feature_bindings(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<LlmFeatureBinding>> {
+    let now = now_string();
+    for key in llm::LLM_FEATURE_KEYS {
+        sqlx::query(
+            "INSERT INTO llm_feature_bindings(feature_key, llm_setting_id, updated_at) \
+             VALUES(?, NULL, ?) \
+             ON CONFLICT(feature_key) DO UPDATE SET llm_setting_id=NULL, updated_at=excluded.updated_at",
+        )
+        .bind(key)
+        .bind(&now)
+        .execute(&state.db.pool)
+        .await?;
+    }
+    list_llm_feature_bindings(state).await
+}
+
+#[tauri::command]
+pub async fn apply_recommended_llm_bindings(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<LlmFeatureBinding>> {
+    let rows = sqlx::query_as::<_, LlmSettingRow>(
+        "SELECT id, provider, base_url, model, api_key, extra_headers, timeout_seconds, note, is_active, created_at, updated_at FROM llm_settings ORDER BY id DESC",
+    )
+    .fetch_all(&state.db.pool)
+    .await?;
+    let now = now_string();
+    for key in llm::LLM_FEATURE_KEYS {
+        let recommended = llm::recommend_setting_for_feature(key, &rows);
+        sqlx::query(
+            "INSERT INTO llm_feature_bindings(feature_key, llm_setting_id, updated_at) \
+             VALUES(?, ?, ?) \
+             ON CONFLICT(feature_key) DO UPDATE SET llm_setting_id=excluded.llm_setting_id, updated_at=excluded.updated_at",
+        )
+        .bind(key)
+        .bind(recommended)
+        .bind(&now)
+        .execute(&state.db.pool)
+        .await?;
+    }
+    list_llm_feature_bindings(state).await
+}
+
+#[tauri::command]
+pub async fn benchmark_and_recommend_llm_bindings(
+    state: State<'_, AppState>,
+) -> AppResult<LlmBenchmarkRecommendationResponse> {
+    let rows = sqlx::query_as::<_, LlmSettingRow>(
+        "SELECT id, provider, base_url, model, api_key, extra_headers, timeout_seconds, note, is_active, created_at, updated_at FROM llm_settings ORDER BY id DESC",
+    )
+    .fetch_all(&state.db.pool)
+    .await?;
+
+    let results = llm::benchmark_all_settings(&rows, &state.secrets).await;
+    let tested_count = results.len();
+    let available_count = results.iter().filter(|item| item.available).count();
+
+    if available_count > 0 {
+        let now = now_string();
+        for key in llm::LLM_FEATURE_KEYS {
+            if let Some(recommended) = llm::recommend_setting_from_benchmarks(key, &rows, &results)
+            {
+                sqlx::query(
+                    "INSERT INTO llm_feature_bindings(feature_key, llm_setting_id, updated_at) \
+                     VALUES(?, ?, ?) \
+                     ON CONFLICT(feature_key) DO UPDATE SET llm_setting_id=excluded.llm_setting_id, updated_at=excluded.updated_at",
+                )
+                .bind(key)
+                .bind(recommended)
+                .bind(&now)
+                .execute(&state.db.pool)
+                .await?;
+            }
+        }
+    }
+
+    let bindings = list_llm_feature_bindings(state).await?;
+    Ok(LlmBenchmarkRecommendationResponse {
+        results,
+        bindings,
+        tested_count,
+        available_count,
+    })
+}
+
+#[tauri::command]
+pub async fn list_provider_models(
+    state: State<'_, AppState>,
+    payload: ProviderModelListInput,
+) -> AppResult<Vec<ProviderModelOption>> {
+    let defaults = provider_defaults(&payload.provider)?;
+    let base_url = clean_optional(payload.base_url).unwrap_or_else(|| defaults.0.into());
+    if payload.provider != "xcli" {
+        url::Url::parse(&base_url)
+            .map_err(|_| AppError::validation("base_url", "A valid base URL is required"))?;
+    }
+
+    let provided_secret = clean_optional(payload.api_key);
+    let api_key = if let Some(secret) = provided_secret {
+        secret
+    } else if let Some(setting_id) = payload.setting_id {
+        let row = load_llm_row(&state, setting_id).await?;
+        llm::config_from_row(row, &state.secrets).api_key
+    } else {
+        let prior_id = sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM llm_settings WHERE provider=? ORDER BY is_active DESC, id DESC LIMIT 1",
+        )
+        .bind(&payload.provider)
+        .fetch_optional(&state.db.pool)
+        .await?;
+        prior_id
+            .and_then(|id| state.secrets.get(&llm_secret_key(id)))
+            .unwrap_or_default()
+    };
+
+    let config = crate::llm::LlmConfig {
+        provider: payload.provider,
+        base_url,
+        model: String::new(),
+        api_key,
+        extra_headers: payload.extra_headers,
+        timeout_seconds: 12,
+    };
+    llm::fetch_provider_models(&config).await
 }
 
 #[tauri::command]
@@ -1445,6 +1915,7 @@ pub async fn create_llm_setting(
     } else {
         None
     };
+    let note = clean_optional(payload.note).unwrap_or_default();
     let now = now_string();
     let mut transaction = state.db.pool.begin().await?;
     sqlx::query("UPDATE llm_settings SET is_active=0, updated_at=?")
@@ -1452,14 +1923,15 @@ pub async fn create_llm_setting(
         .execute(&mut *transaction)
         .await?;
     let id = sqlx::query(
-        "INSERT INTO llm_settings(provider, base_url, model, api_key, extra_headers, timeout_seconds, is_active, created_at, updated_at) \
-         VALUES(?, ?, ?, '', ?, ?, 1, ?, ?)",
+        "INSERT INTO llm_settings(provider, base_url, model, api_key, extra_headers, timeout_seconds, note, is_active, created_at, updated_at) \
+         VALUES(?, ?, ?, '', ?, ?, ?, 1, ?, ?)",
     )
     .bind(provider)
     .bind(base_url)
     .bind(model)
     .bind(serde_json::to_string(&payload.extra_headers)?)
     .bind(timeout_seconds)
+    .bind(note)
     .bind(&now)
     .bind(&now)
     .execute(&mut *transaction)
@@ -1521,6 +1993,7 @@ pub async fn update_llm_setting(
             "timeout_seconds must be between 5 and 600",
         ));
     }
+    let note = clean_optional(payload.note).unwrap_or_default();
     let now = now_string();
     let mut transaction = state.db.pool.begin().await?;
     sqlx::query("UPDATE llm_settings SET is_active=0, updated_at=?")
@@ -1528,13 +2001,14 @@ pub async fn update_llm_setting(
         .execute(&mut *transaction)
         .await?;
     sqlx::query(
-        "UPDATE llm_settings SET provider=?, base_url=?, model=?, extra_headers=?, timeout_seconds=?, is_active=1, updated_at=? WHERE id=?",
+        "UPDATE llm_settings SET provider=?, base_url=?, model=?, extra_headers=?, timeout_seconds=?, note=?, is_active=1, updated_at=? WHERE id=?",
     )
     .bind(payload.provider)
     .bind(base_url)
     .bind(model)
     .bind(serde_json::to_string(&payload.extra_headers)?)
     .bind(timeout_seconds)
+    .bind(note)
     .bind(&now)
     .bind(id)
     .execute(&mut *transaction)
@@ -1581,6 +2055,11 @@ pub async fn apply_llm_setting(state: State<'_, AppState>, id: i64) -> AppResult
 #[tauri::command]
 pub async fn delete_llm_setting(state: State<'_, AppState>, id: i64) -> AppResult<()> {
     let row = load_llm_row(&state, id).await?;
+    sqlx::query("UPDATE llm_feature_bindings SET llm_setting_id=NULL, updated_at=? WHERE llm_setting_id=?")
+        .bind(now_string())
+        .bind(id)
+        .execute(&state.db.pool)
+        .await?;
     sqlx::query("DELETE FROM llm_settings WHERE id=?")
         .bind(id)
         .execute(&state.db.pool)
@@ -2226,5 +2705,74 @@ mod tests {
         let last = ws_payload.messages.last().unwrap();
         assert!(last.content.trim().is_empty());
         assert_eq!(ws_payload.target_log_ids.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn previews_template_with_sample_data_and_rejects_invalid_vars() {
+        let valid = preview_template_sample(TemplatePreviewInput {
+            template_type: "weekly_report".into(),
+            content:
+                "# {{ title }}\n\n周期：{{ period_start }} ~ {{ period_end }}\n\n{{ ai_content }}"
+                    .into(),
+        })
+        .await
+        .unwrap();
+        assert!(valid.rendered_markdown.contains("2026-12-14"));
+        assert!(valid.rendered_markdown.contains("核心工作台"));
+
+        let invalid = preview_template_sample(TemplatePreviewInput {
+            template_type: "weekly_report".into(),
+            content: "{{ unknown_variable }}".into(),
+        })
+        .await;
+        assert!(invalid.is_err());
+    }
+
+    #[tokio::test]
+    async fn filters_work_logs_by_search_project_and_origin() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "distill-filter-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let db = crate::db::Database::open(temp_dir.clone()).await.unwrap();
+        let now = now_string();
+        sqlx::query(
+            "INSERT INTO work_logs (work_date, start_date, end_date, project, task, progress, priority, origin, created_at, updated_at) \
+             VALUES ('2026-12-15', '2026-12-15', '2026-12-15', 'Distill', '重构侧边栏', '移除冗余时钟与脉冲动画', 'high', 'manual', ?, ?), \
+                    ('2026-12-16', '2026-12-16', '2026-12-16', 'Infra', 'CI 优化', '并行化构建脚本', 'medium', 'auto', ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(&now)
+        .bind(&now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        let all = query_work_logs_filtered(&db.pool, 1, 10, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(all.total, 2);
+
+        let by_search = query_work_logs_filtered(&db.pool, 1, 10, Some("侧边栏"), None, None)
+            .await
+            .unwrap();
+        assert_eq!(by_search.total, 1);
+        assert_eq!(by_search.items[0].project, "Distill");
+
+        let by_project = query_work_logs_filtered(&db.pool, 1, 10, None, Some("Infra"), None)
+            .await
+            .unwrap();
+        assert_eq!(by_project.total, 1);
+        assert_eq!(by_project.items[0].origin, "auto");
+
+        let by_origin = query_work_logs_filtered(&db.pool, 1, 10, None, None, Some("manual"))
+            .await
+            .unwrap();
+        assert_eq!(by_origin.total, 1);
+        assert_eq!(by_origin.items[0].project, "Distill");
+
+        let _ = std::fs::remove_dir_all(temp_dir);
     }
 }
