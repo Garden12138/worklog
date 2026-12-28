@@ -14,6 +14,7 @@ import {
 
 import { api } from "../api";
 import type { ChatMessage, WorkLog, WorkLogModificationAction } from "../types";
+import { Button } from "./Button";
 
 interface DialogueMessageItem {
   id: string;
@@ -442,24 +443,24 @@ export function WorkLogAiDialogueDialog(props: {
                             载入抽屉微调
                           </button>
                           {applied ? (
-                            <button
-                              type="button"
-                              className="btn btn-secondary btn-sm"
-                              disabled={actionLoading}
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              loading={actionLoading}
                               onClick={() => void applyAction(msg.id, act, true)}
                             >
                               撤销
-                            </button>
+                            </Button>
                           ) : (
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-sm"
-                              disabled={actionLoading}
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              loading={actionLoading}
+                              icon={<Check size={13} />}
                               onClick={() => void applyAction(msg.id, act, false)}
                             >
-                              <Check size={13} />
                               应用修改
-                            </button>
+                            </Button>
                           )}
                         </div>
                       </div>

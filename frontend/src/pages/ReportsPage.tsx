@@ -19,6 +19,7 @@ import {
   X
 } from "lucide-react";
 
+import { Button } from "../components/Button";
 import type { ConfirmRequest } from "../components/ConfirmDialog";
 import { copyPlainText, copyPreviewElement, MarkdownPreview } from "../components/MarkdownPreview";
 import { OptimizationDiffDialog } from "../components/OptimizationDiffDialog";
@@ -105,6 +106,7 @@ export function ReportsPage(props: {
   const [viewMode, setViewMode] = React.useState<EditorViewMode>("split");
   const [saveState, setSaveState] = React.useState<"saved" | "dirty" | "saving">("saved");
   const [moreMenuOpen, setMoreMenuOpen] = React.useState(false);
+  const [isExporting, setIsExporting] = React.useState(false);
 
   const lastSavedRef = React.useRef<{ id: number; title: string; content: string } | null>(null);
   const textareaRef = React.useRef<HTMLTextAreaElement>(null);
@@ -329,15 +331,16 @@ export function ReportsPage(props: {
       <section className="surface-card reports-sidebar-panel">
         <div className="panel-header">
           <h2>报告列表</h2>
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            disabled={props.isGenerating}
+          <Button
+            variant="primary"
+            size="sm"
+            loading={props.isGenerating}
+            loadingText="生成中..."
+            icon={<Plus size={14} />}
             onClick={() => setShowGenModal(true)}
           >
-            <Plus size={14} />
             生成报告
-          </button>
+          </Button>
         </div>
 
         <div className="report-filter-bar">
@@ -381,15 +384,16 @@ export function ReportsPage(props: {
             </div>
             {props.stepProgress && <div className="generating-inline-step">{props.stepProgress}</div>}
             {props.onCancelGeneration && (
-              <button
-                type="button"
-                className="btn btn-danger btn-sm"
+              <Button
+                variant="danger"
+                size="sm"
                 style={{ alignSelf: "flex-start", height: 24 }}
-                disabled={props.isCancelling}
+                loading={props.isCancelling}
+                loadingText="正在取消..."
                 onClick={props.onCancelGeneration}
               >
-                {props.isCancelling ? "正在取消..." : "取消生成"}
-              </button>
+                取消生成
+              </Button>
             )}
           </div>
         )}
@@ -486,15 +490,24 @@ export function ReportsPage(props: {
               AI 润色
             </button>
 
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={() => void props.onExport(selected.id)}
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={isExporting}
+              loadingText="导出中..."
+              icon={<Download size={13} />}
+              onClick={async () => {
+                setIsExporting(true);
+                try {
+                  await props.onExport(selected.id);
+                } finally {
+                  setIsExporting(false);
+                }
+              }}
               title="导出 Word DOCX 文档"
             >
-              <Download size={13} />
               DOCX
-            </button>
+            </Button>
 
             <button
               type="button"
@@ -760,15 +773,17 @@ export function ReportsPage(props: {
               >
                 取消
               </button>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={isOptimizing || optRequest.trim().length < 2}
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={optRequest.trim().length < 2}
+                loading={isOptimizing}
+                loadingText="生成中..."
+                icon={<Sparkles size={14} />}
                 onClick={() => void runOptimize()}
               >
-                {isOptimizing ? <LoaderCircle className="spin" size={14} /> : <Sparkles size={14} />}
-                {isOptimizing ? "生成中..." : "生成对比版本"}
-              </button>
+                生成对比版本
+              </Button>
             </div>
           </div>
         </div>
@@ -883,15 +898,16 @@ export function ReportsPage(props: {
               >
                 取消
               </button>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={isSendingEmail}
+              <Button
+                variant="primary"
+                size="sm"
+                loading={isSendingEmail}
+                loadingText="发送中..."
+                icon={<Send size={14} />}
                 onClick={() => void handleSendEmail()}
               >
-                {isSendingEmail ? <LoaderCircle className="spin" size={14} /> : <Send size={14} />}
-                {isSendingEmail ? "发送中..." : "保存并发送"}
-              </button>
+                保存并发送
+              </Button>
             </div>
           </div>
         </div>

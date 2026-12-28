@@ -179,10 +179,14 @@ pub async fn validate_source(source_type: &str, path: &str) -> AppResult<()> {
             }
         }
         "cursor" => {
-            if cursor_workspace_roots(&path).is_empty() && cursor_global_dbs(&path).is_empty() {
+            if cursor_workspace_roots(&path).is_empty()
+                && cursor_global_dbs(&path).is_empty()
+                && cursor_molten_dbs(&path).is_empty()
+                && cursor_agent_host_dirs(&path).is_empty()
+            {
                 return Err(AppError::validation(
                     "path",
-                    "A Cursor directory must contain workspaceStorage or globalStorage",
+                    "A Cursor directory must contain workspaceStorage, globalStorage, or molten data",
                 ));
             }
         }
@@ -792,6 +796,60 @@ fn git_config(path: &Path, key: &str) -> AppResult<String> {
     }
 }
 
+fn is_codex_automated_trigger(trigger: &str) -> bool {
+    let lower = trigger.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "guardian_review"
+            | "scheduled_task_setup"
+            | "automation_heartbeat_scheduled"
+            | "automation_heartbeat_run_now"
+    ) || lower.starts_with("automation_")
+        || lower.starts_with("scheduled_")
+}
+
+fn codex_record_turn_trigger(value: &Value) -> Option<&str> {
+    value
+        .get("payload")
+        .and_then(|p| p.get("turn_attribution"))
+        .and_then(|ta| ta.get("turn_trigger"))
+        .and_then(Value::as_str)
+}
+
+fn is_codex_auto_review_model(value: &Value) -> bool {
+    let payload = value.get("payload").unwrap_or(&Value::Null);
+    let model = payload
+        .get("thread_settings")
+        .and_then(|s| s.get("model"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            payload
+                .get("collaboration_mode")
+                .and_then(|m| m.get("model"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| payload.get("model").and_then(Value::as_str));
+    matches!(model, Some("codex-auto-review"))
+}
+
+fn is_codex_interactive_event(value: &Value) -> bool {
+    let record_type = value
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let payload = value.get("payload").unwrap_or(&Value::Null);
+    if record_type == "response_item"
+        && payload.get("type").and_then(Value::as_str) == Some("message")
+    {
+        return matches!(
+            payload.get("role").and_then(Value::as_str),
+            Some("user" | "assistant")
+        );
+    }
+    record_type == "event_msg"
+        && payload.get("type").and_then(Value::as_str) == Some("task_complete")
+}
+
 fn collect_codex(
     source: &ActivitySource,
     date: NaiveDate,
@@ -821,11 +879,18 @@ fn collect_codex(
             .to_string();
         let mut cwd: Option<PathBuf> = None;
         let mut final_answer: Option<String> = None;
+        let mut is_auto_review = false;
+        let mut current_turn_automated = false;
+        let mut file_evidence = Vec::new();
         for line in reader.lines() {
             let Ok(line) = line else { continue };
             let Ok(value) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
+            if is_codex_auto_review_model(&value) {
+                is_auto_review = true;
+                break;
+            }
             let record_type = value
                 .get("type")
                 .and_then(Value::as_str)
@@ -843,15 +908,33 @@ fn collect_codex(
                     .get("cwd")
                     .and_then(Value::as_str)
                     .map(PathBuf::from);
+            } else if record_type == "event_msg"
+                && payload.get("type").and_then(Value::as_str) == Some("task_started")
+            {
+                if let Some(trigger) = codex_record_turn_trigger(&value) {
+                    if trigger.eq_ignore_ascii_case("guardian_review") {
+                        is_auto_review = true;
+                        break;
+                    }
+                    current_turn_automated = is_codex_automated_trigger(trigger);
+                } else {
+                    current_turn_automated = false;
+                }
             } else if record_type == "response_item"
                 && payload.get("type").and_then(Value::as_str) == Some("message")
                 && payload.get("role").and_then(Value::as_str) == Some("assistant")
                 && payload.get("phase").and_then(Value::as_str) == Some("final_answer")
             {
-                final_answer = response_text(payload.get("content").unwrap_or(&Value::Null));
+                if !current_turn_automated {
+                    final_answer = response_text(payload.get("content").unwrap_or(&Value::Null));
+                }
             } else if record_type == "event_msg"
                 && payload.get("type").and_then(Value::as_str) == Some("task_complete")
             {
+                if current_turn_automated {
+                    final_answer = None;
+                    continue;
+                }
                 let Some(occurred_at) = record_timestamp(&value) else {
                     continue;
                 };
@@ -872,7 +955,7 @@ fn collect_codex(
                     .and_then(Value::as_i64)
                     .map(|value| value.to_string())
                     .unwrap_or_else(|| occurred_at.timestamp_millis().to_string());
-                result.push(CollectedEvidence {
+                file_evidence.push(CollectedEvidence {
                     source_id: source.id,
                     source_type: "codex".into(),
                     source_key: format!("codex:{session_id}:{ordinal}"),
@@ -883,6 +966,9 @@ fn collect_codex(
                 });
             }
         }
+        if !is_auto_review {
+            result.extend(file_evidence);
+        }
     }
     Ok(result)
 }
@@ -892,15 +978,245 @@ async fn collect_cursor(
     date: NaiveDate,
     workspaces: &[(PathBuf, String)],
 ) -> AppResult<Vec<CollectedEvidence>> {
+    let ai_tracking_db = cursor_ai_tracking_db();
+    collect_cursor_with_options(source, date, workspaces, ai_tracking_db.as_deref()).await
+}
+
+async fn collect_cursor_with_options(
+    source: &ActivitySource,
+    date: NaiveDate,
+    workspaces: &[(PathBuf, String)],
+    ai_tracking_db: Option<&Path>,
+) -> AppResult<Vec<CollectedEvidence>> {
     let (start, end) = day_bounds(date)?;
+    let start_ms = start.timestamp_millis();
+    let end_ms = end.timestamp_millis();
     let mut result = Vec::new();
     let mut seen_keys = HashSet::new();
 
     let path = Path::new(&source.path);
     let workspace_roots = cursor_workspace_roots(path);
     let global_dbs = cursor_global_dbs(path);
+    let molten_dbs = cursor_molten_dbs(path);
+    let agent_host_dirs = cursor_agent_host_dirs(path);
 
-    // 1. Scan modern Cursor globalStorage/state.vscdb (composerHeaders table)
+    // 0. Load Cursor AI code tracking activity for this day (fast indexed query)
+    let tracked_by_conv = match ai_tracking_db {
+        Some(db_path) => load_cursor_ai_tracking_for_range(db_path, start_ms, end_ms).await,
+        None => BTreeMap::new(),
+    };
+
+    // 1. Scan Cursor 3.x molten/molten-search-index.sqlite
+    for db_path in molten_dbs {
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .read_only(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let mut connection = match SqliteConnection::connect_with(&options).await {
+            Ok(connection) => connection,
+            Err(_) => continue,
+        };
+
+        let has_sessions = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sessions'",
+        )
+        .fetch_one(&mut connection)
+        .await
+        .unwrap_or(0);
+        if has_sessions == 0 {
+            continue;
+        }
+
+        let rows = sqlx::query(
+            "SELECT s.session_id, s.title, s.updated_at, s.workspace, s.side_chat, s.host, COUNT(t.turn) AS turn_count \
+             FROM sessions s \
+             LEFT JOIN turns t ON t.session = s.id \
+             GROUP BY s.id",
+        )
+        .fetch_all(&mut connection)
+        .await
+        .unwrap_or_default();
+
+        for row in rows {
+            let side_chat: i64 = row.try_get("side_chat").unwrap_or(0);
+            if side_chat != 0 {
+                continue;
+            }
+            let host: String = row.try_get("host").unwrap_or_default();
+            if !host.is_empty() && host != "local" {
+                continue;
+            }
+            let session_id: String = match row.try_get("session_id") {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if session_id.trim().is_empty() {
+                continue;
+            }
+
+            let updated_at_ms: i64 = row.try_get("updated_at").unwrap_or(0);
+            let turn_count: i64 = row.try_get("turn_count").unwrap_or(0);
+            let tracked = tracked_by_conv.get(&session_id);
+            let updated_in_day = updated_at_ms >= start_ms && updated_at_ms < end_ms;
+
+            if !updated_in_day && tracked.is_none() {
+                continue;
+            }
+            if turn_count == 0 && tracked.is_none() {
+                continue;
+            }
+
+            let title: String = row.try_get("title").unwrap_or_default();
+            let trimmed_title = title.trim();
+            if trimmed_title.is_empty() && tracked.is_none() {
+                continue;
+            }
+
+            let occurred_at = tracked
+                .and_then(|t| timestamp_from_millis(t.max_ts))
+                .or_else(|| timestamp_from_millis(updated_at_ms));
+            let Some(occurred_at) = occurred_at else {
+                continue;
+            };
+
+            let source_key = format!("cursor:{session_id}");
+            if !seen_keys.insert(source_key.clone()) {
+                continue;
+            }
+
+            let workspace_str: String = row.try_get("workspace").unwrap_or_default();
+            let workspace_path = parse_file_uri_or_path(&workspace_str);
+            let display_title = if trimmed_title.is_empty() {
+                "Cursor 完成会话"
+            } else {
+                trimmed_title
+            };
+            let files_changed = tracked.map(|t| t.files.len() as i64).unwrap_or(0);
+            let summary = if files_changed > 0 {
+                format!("{display_title}（涉及 {files_changed} 个文件变更）")
+            } else {
+                display_title.to_string()
+            };
+
+            result.push(CollectedEvidence {
+                source_id: source.id,
+                source_type: "cursor".into(),
+                source_key,
+                project: project_for_path(
+                    workspace_path.as_deref(),
+                    workspaces,
+                    &source.display_name,
+                ),
+                summary: truncate_utf8_bytes(&summary, MAX_SUMMARY_BYTES),
+                occurred_at,
+                metadata: json!({
+                    "session_id": session_id,
+                    "source": "molten",
+                    "turns": turn_count,
+                    "files_changed": files_changed
+                }),
+            });
+        }
+    }
+
+    // 2. Scan Cursor Agent Host Daemon sessions/*/meta.json
+    for host_dir in agent_host_dirs {
+        let sessions_dir = host_dir.join("sessions");
+        let Ok(entries) = fs::read_dir(&sessions_dir) else {
+            continue;
+        };
+        let subagent_ids = cursor_agent_host_subagent_ids(&host_dir).await;
+
+        for entry in entries.flatten() {
+            let meta_path = entry.path().join("meta.json");
+            if !meta_path.is_file() {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&meta_path) else {
+                continue;
+            };
+            let Ok(meta) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let Some(session_id) = meta.get("sessionId").and_then(Value::as_str) else {
+                continue;
+            };
+            if subagent_ids.contains(session_id) {
+                continue;
+            }
+            let source_key = format!("cursor:{session_id}");
+            if seen_keys.contains(&source_key) {
+                continue;
+            }
+
+            let created_ms = meta.get("createdAtMs").and_then(Value::as_i64).unwrap_or(0);
+            let updated_ms = meta.get("updatedAtMs").and_then(Value::as_i64).unwrap_or(0);
+            let tracked = tracked_by_conv.get(session_id);
+            let in_day = (updated_ms >= start_ms && updated_ms < end_ms)
+                || (created_ms >= start_ms && created_ms < end_ms);
+
+            if !in_day && tracked.is_none() {
+                continue;
+            }
+
+            let title = meta
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if title.is_empty() && tracked.is_none() {
+                continue;
+            }
+
+            let occurred_at = tracked
+                .and_then(|t| timestamp_from_millis(t.max_ts))
+                .or_else(|| timestamp_from_millis(updated_ms))
+                .or_else(|| timestamp_from_millis(created_ms));
+            let Some(occurred_at) = occurred_at else {
+                continue;
+            };
+
+            let workspace_path = meta
+                .get("workspacePaths")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .and_then(parse_file_uri_or_path);
+
+            let display_title = if title.is_empty() {
+                "Cursor 完成会话"
+            } else {
+                title
+            };
+            let files_changed = tracked.map(|t| t.files.len() as i64).unwrap_or(0);
+            let summary = if files_changed > 0 {
+                format!("{display_title}（涉及 {files_changed} 个文件变更）")
+            } else {
+                display_title.to_string()
+            };
+
+            seen_keys.insert(source_key.clone());
+            result.push(CollectedEvidence {
+                source_id: source.id,
+                source_type: "cursor".into(),
+                source_key,
+                project: project_for_path(
+                    workspace_path.as_deref(),
+                    workspaces,
+                    &source.display_name,
+                ),
+                summary: truncate_utf8_bytes(&summary, MAX_SUMMARY_BYTES),
+                occurred_at,
+                metadata: json!({
+                    "session_id": session_id,
+                    "source": "agent_host",
+                    "files_changed": files_changed
+                }),
+            });
+        }
+    }
+
+    // 3. Scan legacy Cursor globalStorage/state.vscdb (composerHeaders table)
     for db_path in global_dbs {
         let options = SqliteConnectOptions::new()
             .filename(&db_path)
@@ -1234,6 +1550,157 @@ async fn collect_cursor(
         }
     }
     Ok(result)
+}
+
+struct CursorTrackedActivity {
+    max_ts: i64,
+    files: HashSet<String>,
+}
+
+async fn load_cursor_ai_tracking_for_range(
+    db_path: &Path,
+    start_ms: i64,
+    end_ms: i64,
+) -> BTreeMap<String, CursorTrackedActivity> {
+    let mut map: BTreeMap<String, CursorTrackedActivity> = BTreeMap::new();
+    if !db_path.is_file() {
+        return map;
+    }
+    let options = SqliteConnectOptions::new()
+        .filename(db_path)
+        .read_only(true)
+        .busy_timeout(std::time::Duration::from_secs(3));
+    let mut conn = match SqliteConnection::connect_with(&options).await {
+        Ok(c) => c,
+        Err(_) => return map,
+    };
+    let rows: Vec<(Option<String>, Option<String>, i64)> = sqlx::query_as(
+        "SELECT conversationId, fileName, createdAt FROM ai_code_hashes \
+         WHERE createdAt >= ? AND createdAt < ? AND source = 'composer'",
+    )
+    .bind(start_ms)
+    .bind(end_ms)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap_or_default();
+
+    for (conv_id, file_name, created_at) in rows {
+        let Some(conv_id) = conv_id.filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let entry = map.entry(conv_id).or_insert_with(|| CursorTrackedActivity {
+            max_ts: created_at,
+            files: HashSet::new(),
+        });
+        if created_at > entry.max_ts {
+            entry.max_ts = created_at;
+        }
+        if let Some(f) = file_name.filter(|s| !s.trim().is_empty()) {
+            entry.files.insert(f);
+        }
+    }
+    map
+}
+
+fn cursor_ai_tracking_db() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    let candidate = home.join(".cursor/ai-tracking/ai-code-tracking.db");
+    candidate.is_file().then_some(candidate)
+}
+
+fn cursor_molten_dbs(path: &Path) -> Vec<PathBuf> {
+    let mut dbs = Vec::new();
+    let mut candidates = vec![
+        path.join("molten/molten-search-index.sqlite"),
+        path.join("molten-search-index.sqlite"),
+    ];
+    if let Some(parent) = path.parent() {
+        candidates.push(parent.join("molten/molten-search-index.sqlite"));
+    }
+    for candidate in candidates {
+        if candidate.is_file() && !dbs.contains(&candidate) {
+            dbs.push(candidate);
+        }
+    }
+    dbs
+}
+
+fn cursor_agent_host_dirs(path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut ledger_candidates = vec![
+        path.join("globalStorage/agent-host-import-ledger.json"),
+        path.join("User/globalStorage/agent-host-import-ledger.json"),
+    ];
+    if let Some(parent) = path.parent() {
+        ledger_candidates.push(parent.join("globalStorage/agent-host-import-ledger.json"));
+    }
+    for ledger_path in ledger_candidates {
+        if let Ok(raw) = fs::read_to_string(&ledger_path) {
+            if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+                if let Some(targets) = value.get("targets").and_then(Value::as_object) {
+                    for key in targets.keys() {
+                        let sock_str = key.split('\0').last().unwrap_or(key);
+                        let sock_path = PathBuf::from(sock_str);
+                        let candidate = if sock_path.extension().and_then(|e| e.to_str()) == Some("sock") {
+                            sock_path.parent().map(Path::to_path_buf)
+                        } else {
+                            Some(sock_path)
+                        };
+                        if let Some(dir) = candidate {
+                            if dir.join("sessions").is_dir() && !dirs.contains(&dir) {
+                                dirs.push(dir);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    {
+        for fallback in [
+            home.join(".cursor/agent-host-daemon"),
+            home.join(".grok/agent-host-daemon"),
+        ] {
+            if fallback.join("sessions").is_dir() && !dirs.contains(&fallback) {
+                dirs.push(fallback);
+            }
+        }
+    }
+    dirs
+}
+
+async fn cursor_agent_host_subagent_ids(host_dir: &Path) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let db_path = host_dir.join("data.sqlite");
+    if !db_path.is_file() {
+        return ids;
+    }
+    let options = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .read_only(true)
+        .busy_timeout(std::time::Duration::from_secs(3));
+    let mut conn = match SqliteConnection::connect_with(&options).await {
+        Ok(c) => c,
+        Err(_) => return ids,
+    };
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT CAST(value AS TEXT) FROM ItemTable WHERE key LIKE 'agentHostDaemon:subagentChild:%'",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap_or_default();
+    for (raw,) in rows {
+        let trimmed = raw.trim().trim_matches('"');
+        if !trimmed.is_empty() {
+            ids.insert(trimmed.to_string());
+        }
+    }
+    ids
 }
 
 fn cursor_global_dbs(path: &Path) -> Vec<PathBuf> {
@@ -1949,50 +2416,29 @@ pub async fn compute_agent_breakdown(
     let sunday_str = sunday.format("%Y-%m-%d").to_string();
 
     let sources: Vec<(i64, String, String, String)> = sqlx::query_as(
-        "SELECT id, source_type, display_name, path FROM activity_sources WHERE source_type IN ('cursor', 'codex') AND enabled=1",
+        "SELECT id, source_type, display_name, path FROM activity_sources WHERE source_type IN ('cursor', 'codex') AND enabled=1 ORDER BY id",
     )
     .fetch_all(pool)
     .await
     .unwrap_or_default();
 
-    let mut cursor_path: Option<PathBuf> = None;
-    let mut codex_path: Option<PathBuf> = None;
+    let mut cursor_paths: Vec<PathBuf> = Vec::new();
+    let mut codex_paths: Vec<PathBuf> = Vec::new();
     for (_, st, _, p) in &sources {
-        if st == "cursor" && cursor_path.is_none() {
-            cursor_path = Some(PathBuf::from(p));
-        } else if st == "codex" && codex_path.is_none() {
-            codex_path = Some(PathBuf::from(p));
+        let pb = PathBuf::from(p);
+        if st == "cursor" {
+            if !cursor_paths.contains(&pb) {
+                cursor_paths.push(pb);
+            }
+        } else if st == "codex" && !codex_paths.contains(&pb) {
+            codex_paths.push(pb);
         }
     }
 
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    if cursor_path.is_none() {
-        let default_cursor = if cfg!(target_os = "macos") {
-            home.join("Library/Application Support/Cursor/User")
-        } else if cfg!(target_os = "windows") {
-            std::env::var_os("APPDATA")
-                .map(PathBuf::from)
-                .map(|p| p.join("Cursor/User"))
-                .unwrap_or_else(|| home.join(".config/Cursor/User"))
-        } else {
-            home.join(".config/Cursor/User")
-        };
-        if default_cursor.is_dir() {
-            cursor_path = Some(default_cursor);
-        }
-    }
-    if codex_path.is_none() {
-        let default_codex = home.join(".codex");
-        if default_codex.join("sessions").is_dir() {
-            codex_path = Some(default_codex);
-        }
-    }
+    // Strictly respect enabled activity_sources; do NOT fall back to default paths.
 
     // 1. Cursor
-    if let Some(cp) = cursor_path {
+    if !cursor_paths.is_empty() {
         let evidence_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM activity_evidence WHERE source_type='cursor' AND (activity_date BETWEEN ? AND ?)",
         )
@@ -2002,18 +2448,30 @@ pub async fn compute_agent_breakdown(
         .await
         .unwrap_or(0);
 
-        let (duration_sec, detected_sessions) =
-            compute_cursor_duration(&cp, start_utc, end_utc).await;
-        let final_count = evidence_count.max(detected_sessions as i64);
-        let final_hours = if duration_sec > 0 {
-            (duration_sec as f64 / 3600.0 * 10.0).round() / 10.0
+        let ai_tracking_db = cursor_ai_tracking_db();
+        let mut total_duration_sec: i64 = 0;
+        let mut total_detected_sessions: usize = 0;
+        for cp in &cursor_paths {
+            let (duration_sec, detected_sessions) = compute_cursor_duration_with_options(
+                cp,
+                ai_tracking_db.as_deref(),
+                start_utc,
+                end_utc,
+            )
+            .await;
+            total_duration_sec += duration_sec;
+            total_detected_sessions += detected_sessions;
+        }
+        let final_count = evidence_count.max(total_detected_sessions as i64);
+        let final_hours = if total_duration_sec > 0 {
+            (total_duration_sec as f64 / 3600.0 * 10.0).round() / 10.0
         } else if final_count > 0 {
             ((final_count as f64 * 0.3) * 10.0).round() / 10.0
         } else {
             0.0
         };
 
-        let formatted = format_hours_and_mins(final_hours, duration_sec);
+        let formatted = format_hours_and_mins(final_hours, total_duration_sec);
         stats.push(crate::models::AgentSessionStat {
             agent: "Cursor".to_string(),
             session_count: final_count,
@@ -2023,7 +2481,7 @@ pub async fn compute_agent_breakdown(
     }
 
     // 2. Codex
-    if let Some(cp) = codex_path {
+    if !codex_paths.is_empty() {
         let evidence_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM activity_evidence WHERE source_type='codex' AND (activity_date BETWEEN ? AND ?)",
         )
@@ -2033,17 +2491,24 @@ pub async fn compute_agent_breakdown(
         .await
         .unwrap_or(0);
 
-        let (duration_sec, detected_sessions) = compute_codex_duration(&cp, monday, sunday).await;
-        let final_count = evidence_count.max(detected_sessions as i64);
-        let final_hours = if duration_sec > 0 {
-            (duration_sec as f64 / 3600.0 * 10.0).round() / 10.0
+        let mut total_duration_sec: i64 = 0;
+        let mut total_detected_sessions: usize = 0;
+        for cp in &codex_paths {
+            let (duration_sec, detected_sessions) =
+                compute_codex_duration(cp, monday, sunday).await;
+            total_duration_sec += duration_sec;
+            total_detected_sessions += detected_sessions;
+        }
+        let final_count = evidence_count.max(total_detected_sessions as i64);
+        let final_hours = if total_duration_sec > 0 {
+            (total_duration_sec as f64 / 3600.0 * 10.0).round() / 10.0
         } else if final_count > 0 {
             ((final_count as f64 * 0.3) * 10.0).round() / 10.0
         } else {
             0.0
         };
 
-        let formatted = format_hours_and_mins(final_hours, duration_sec);
+        let formatted = format_hours_and_mins(final_hours, total_duration_sec);
         stats.push(crate::models::AgentSessionStat {
             agent: "Codex".to_string(),
             session_count: final_count,
@@ -2055,56 +2520,15 @@ pub async fn compute_agent_breakdown(
     stats
 }
 
-async fn compute_cursor_duration(
-    cursor_dir: &Path,
-    start_utc: DateTime<Utc>,
-    end_utc: DateTime<Utc>,
-) -> (i64, usize) {
-    let db_path = cursor_dir.join("globalStorage/state.vscdb");
-    if !db_path.is_file() {
-        return (0, 0);
-    }
-
-    let options = SqliteConnectOptions::new()
-        .filename(&db_path)
-        .read_only(true)
-        .busy_timeout(std::time::Duration::from_secs(3));
-
-    let mut conn = match SqliteConnection::connect_with(&options).await {
-        Ok(c) => c,
-        Err(_) => return (0, 0),
-    };
-
-    let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT value FROM cursorDiskKV WHERE key >= 'bubbleId:' AND key < 'bubbleId;' AND key NOT LIKE '%/s:%' AND key NOT LIKE '%/t:%'",
-    )
-    .fetch_all(&mut conn)
-    .await
-    .unwrap_or_default();
-
-    let mut timestamps: Vec<DateTime<Utc>> = Vec::new();
-    for (v,) in rows {
-        if let Ok(val) = serde_json::from_str::<Value>(&v) {
-            if let Some(c) = val.get("createdAt").and_then(Value::as_str) {
-                if let Ok(dt) = DateTime::parse_from_rfc3339(c) {
-                    let utc = dt.with_timezone(&Utc);
-                    if utc >= start_utc && utc <= end_utc {
-                        timestamps.push(utc);
-                    }
-                }
-            }
-        }
-    }
-
+fn cluster_timestamps_duration(timestamps: &mut [DateTime<Utc>]) -> (i64, usize) {
     if timestamps.is_empty() {
         return (0, 0);
     }
-
     timestamps.sort();
     let mut total_sec: i64 = 0;
     let mut cur_start = timestamps[0];
     let mut cur_end = timestamps[0];
-    let mut sessions = 1;
+    let mut clusters = 1;
 
     for t in timestamps.iter().skip(1) {
         let gap = (*t - cur_end).num_seconds();
@@ -2113,14 +2537,184 @@ async fn compute_cursor_duration(
         } else {
             let session_dur = (cur_end - cur_start).num_seconds().max(60) + 120;
             total_sec += session_dur;
-            sessions += 1;
+            clusters += 1;
             cur_start = *t;
             cur_end = *t;
         }
     }
     total_sec += (cur_end - cur_start).num_seconds().max(60) + 120;
+    (total_sec, clusters)
+}
 
-    (total_sec, sessions)
+async fn compute_cursor_duration_with_options(
+    cursor_dir: &Path,
+    ai_tracking_db: Option<&Path>,
+    start_utc: DateTime<Utc>,
+    end_utc: DateTime<Utc>,
+) -> (i64, usize) {
+    let start_ms = start_utc.timestamp_millis();
+    let end_ms = end_utc.timestamp_millis();
+    let mut timestamps: Vec<DateTime<Utc>> = Vec::new();
+    let mut session_ids: HashSet<String> = HashSet::new();
+
+    // 1. Fast indexed query against ~/.cursor/ai-tracking/ai-code-tracking.db
+    if let Some(db_path) = ai_tracking_db {
+        if db_path.is_file() {
+            let options = SqliteConnectOptions::new()
+                .filename(db_path)
+                .read_only(true)
+                .busy_timeout(std::time::Duration::from_secs(3));
+            if let Ok(mut conn) = SqliteConnection::connect_with(&options).await {
+                let rows: Vec<(Option<String>, i64)> = sqlx::query_as(
+                    "SELECT conversationId, createdAt FROM ai_code_hashes \
+                     WHERE createdAt >= ? AND createdAt <= ? AND source = 'composer'",
+                )
+                .bind(start_ms)
+                .bind(end_ms)
+                .fetch_all(&mut conn)
+                .await
+                .unwrap_or_default();
+
+                for (conv_id, ts_ms) in rows {
+                    if let Some(id) = conv_id.filter(|s| !s.trim().is_empty()) {
+                        session_ids.insert(id);
+                    }
+                    if let Some(dt) = timestamp_from_millis(ts_ms) {
+                        timestamps.push(dt);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Supplement with Molten sessions (captures non-edit planning/research sessions)
+    for db_path in cursor_molten_dbs(cursor_dir) {
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .read_only(true)
+            .busy_timeout(std::time::Duration::from_secs(3));
+        if let Ok(mut conn) = SqliteConnection::connect_with(&options).await {
+            let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+                "SELECT s.session_id, s.updated_at, COUNT(t.turn) \
+                 FROM sessions s \
+                 LEFT JOIN turns t ON t.session = s.id \
+                 WHERE s.side_chat = 0 AND (s.host = 'local' OR s.host = '') \
+                   AND s.updated_at >= ? AND s.updated_at <= ? \
+                 GROUP BY s.id",
+            )
+            .bind(start_ms)
+            .bind(end_ms)
+            .fetch_all(&mut conn)
+            .await
+            .unwrap_or_default();
+
+            for (sid, updated_ms, turn_count) in rows {
+                if sid.trim().is_empty() || turn_count == 0 {
+                    continue;
+                }
+                let is_new = session_ids.insert(sid);
+                if is_new {
+                    if let Some(dt) = timestamp_from_millis(updated_ms) {
+                        timestamps.push(dt);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Supplement with Agent Host Daemon meta.json (excluding subagents)
+    for host_dir in cursor_agent_host_dirs(cursor_dir) {
+        let sessions_dir = host_dir.join("sessions");
+        let Ok(entries) = fs::read_dir(&sessions_dir) else {
+            continue;
+        };
+        let subagent_ids = cursor_agent_host_subagent_ids(&host_dir).await;
+        for entry in entries.flatten() {
+            let meta_path = entry.path().join("meta.json");
+            if !meta_path.is_file() {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&meta_path) else {
+                continue;
+            };
+            let Ok(meta) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let Some(sid) = meta.get("sessionId").and_then(Value::as_str) else {
+                continue;
+            };
+            if subagent_ids.contains(sid) {
+                continue;
+            }
+            let updated_ms = meta.get("updatedAtMs").and_then(Value::as_i64).unwrap_or(0);
+            let created_ms = meta.get("createdAtMs").and_then(Value::as_i64).unwrap_or(0);
+            let in_range_ms = if updated_ms >= start_ms && updated_ms <= end_ms {
+                Some(updated_ms)
+            } else if created_ms >= start_ms && created_ms <= end_ms {
+                Some(created_ms)
+            } else {
+                None
+            };
+            if let Some(ts_ms) = in_range_ms {
+                let is_new = session_ids.insert(sid.to_string());
+                if is_new {
+                    if let Some(dt) = timestamp_from_millis(ts_ms) {
+                        timestamps.push(dt);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Legacy fallback: bounded composerHeaders query only (never full-scan cursorDiskKV!)
+    if session_ids.is_empty() && timestamps.is_empty() {
+        for db_path in cursor_global_dbs(cursor_dir) {
+            let options = SqliteConnectOptions::new()
+                .filename(&db_path)
+                .read_only(true)
+                .busy_timeout(std::time::Duration::from_secs(3));
+            if let Ok(mut conn) = SqliteConnection::connect_with(&options).await {
+                let has_headers = sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='composerHeaders'",
+                )
+                .fetch_one(&mut conn)
+                .await
+                .unwrap_or(0);
+                if has_headers == 0 {
+                    continue;
+                }
+                let rows: Vec<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
+                    "SELECT composerId, createdAt, lastUpdatedAt FROM composerHeaders \
+                     WHERE (isSubagent IS NULL OR isSubagent = 0) \
+                       AND ((lastUpdatedAt >= ? AND lastUpdatedAt <= ?) OR (createdAt >= ? AND createdAt <= ?))",
+                )
+                .bind(start_ms)
+                .bind(end_ms)
+                .bind(start_ms)
+                .bind(end_ms)
+                .fetch_all(&mut conn)
+                .await
+                .unwrap_or_default();
+
+                for (cid, created_opt, updated_opt) in rows {
+                    session_ids.insert(cid);
+                    if let Some(ts) = updated_opt.filter(|t| *t >= start_ms && *t <= end_ms) {
+                        if let Some(dt) = timestamp_from_millis(ts) {
+                            timestamps.push(dt);
+                        }
+                    } else if let Some(ts) = created_opt.filter(|t| *t >= start_ms && *t <= end_ms) {
+                        if let Some(dt) = timestamp_from_millis(ts) {
+                            timestamps.push(dt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (total_sec, clusters) = cluster_timestamps_duration(&mut timestamps);
+    let detected_sessions = session_ids.len().max(clusters);
+    (total_sec, detected_sessions)
 }
 
 async fn compute_codex_duration(
@@ -2147,6 +2741,7 @@ async fn compute_codex_duration(
     };
 
     let mut timestamps: Vec<DateTime<Utc>> = Vec::new();
+    let mut active_sessions: usize = 0;
     let mut files = Vec::new();
     let _ = collect_files(&sessions_dir, "jsonl", &mut files);
 
@@ -2163,43 +2758,51 @@ async fn compute_codex_duration(
             continue;
         };
         let reader = BufReader::new(f);
+        let mut is_auto_review = false;
+        let mut current_turn_automated = false;
+        let mut file_timestamps: Vec<DateTime<Utc>> = Vec::new();
         for line in reader.lines() {
             let Ok(l) = line else { continue };
-            if let Ok(v) = serde_json::from_str::<Value>(&l) {
-                if let Some(ts) = record_timestamp(&v) {
-                    if ts >= start_utc && ts <= end_utc {
-                        timestamps.push(ts);
+            let Ok(v) = serde_json::from_str::<Value>(&l) else {
+                continue;
+            };
+            if is_codex_auto_review_model(&v) {
+                is_auto_review = true;
+                break;
+            }
+            let record_type = v.get("type").and_then(Value::as_str).unwrap_or_default();
+            let payload = v.get("payload").unwrap_or(&Value::Null);
+            if record_type == "event_msg"
+                && payload.get("type").and_then(Value::as_str) == Some("task_started")
+            {
+                if let Some(trigger) = codex_record_turn_trigger(&v) {
+                    if trigger.eq_ignore_ascii_case("guardian_review") {
+                        is_auto_review = true;
+                        break;
                     }
+                    current_turn_automated = is_codex_automated_trigger(trigger);
+                } else {
+                    current_turn_automated = false;
+                }
+                continue;
+            }
+            if current_turn_automated || !is_codex_interactive_event(&v) {
+                continue;
+            }
+            if let Some(ts) = record_timestamp(&v) {
+                if ts >= start_utc && ts <= end_utc {
+                    file_timestamps.push(ts);
                 }
             }
         }
-    }
-
-    if timestamps.is_empty() {
-        return (0, 0);
-    }
-
-    timestamps.sort();
-    let mut total_sec: i64 = 0;
-    let mut cur_start = timestamps[0];
-    let mut cur_end = timestamps[0];
-    let mut sessions = 1;
-
-    for t in timestamps.iter().skip(1) {
-        let gap = (*t - cur_end).num_seconds();
-        if gap <= 15 * 60 {
-            cur_end = *t;
-        } else {
-            let session_dur = (cur_end - cur_start).num_seconds().max(60) + 120;
-            total_sec += session_dur;
-            sessions += 1;
-            cur_start = *t;
-            cur_end = *t;
+        if !is_auto_review && !file_timestamps.is_empty() {
+            active_sessions += 1;
+            timestamps.extend(file_timestamps);
         }
     }
-    total_sec += (cur_end - cur_start).num_seconds().max(60) + 120;
 
-    (total_sec, sessions)
+    let (total_sec, clusters) = cluster_timestamps_duration(&mut timestamps);
+    (total_sec, active_sessions.max(clusters))
 }
 
 fn format_hours_and_mins(hours: f64, seconds: i64) -> String {
@@ -2973,6 +3576,359 @@ mod tests {
         .unwrap();
         assert!(broken_error.is_some());
         database.pool.close().await;
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn cursor_collects_molten_and_ai_tracking_across_days() {
+        let root = test_directory("cursor-molten");
+        let user_dir = root.join("Cursor/User");
+        let molten_dir = root.join("Cursor/molten");
+        let project_dir = root.join("my-project");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(&molten_dir).unwrap();
+        fs::create_dir_all(&project_dir).unwrap();
+
+        let molten_db = molten_dir.join("molten-search-index.sqlite");
+        let m_opts = SqliteConnectOptions::new()
+            .filename(&molten_db)
+            .create_if_missing(true);
+        let mut m_conn = SqliteConnection::connect_with(&m_opts).await.unwrap();
+        sqlx::query(
+            "CREATE TABLE sessions (
+                id INTEGER PRIMARY KEY,
+                session_id TEXT NOT NULL UNIQUE,
+                host TEXT NOT NULL,
+                root TEXT NOT NULL,
+                title TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                workspace TEXT NOT NULL,
+                project INTEGER NOT NULL,
+                pr_url TEXT NOT NULL,
+                side_chat INTEGER NOT NULL,
+                branches TEXT NOT NULL
+            )",
+        )
+        .execute(&mut m_conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE turns (
+                session INTEGER NOT NULL,
+                turn INTEGER NOT NULL,
+                blob TEXT NOT NULL,
+                user TEXT NOT NULL,
+                steps BLOB NOT NULL,
+                PRIMARY KEY (session, turn)
+            )",
+        )
+        .execute(&mut m_conn)
+        .await
+        .unwrap();
+
+        // Multi-day session updated on 2026-01-07
+        let dec22_ts = Shanghai
+            .with_ymd_and_hms(2026, 1, 5, 10, 30, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let dec24_ts = Shanghai
+            .with_ymd_and_hms(2026, 1, 7, 15, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+
+        sqlx::query(
+            "INSERT INTO sessions (id, session_id, host, root, title, updated_at, workspace, project, pr_url, side_chat, branches)
+             VALUES (1, 'sess-main', 'local', '', 'V3.25.6 fix', ?, ?, 0, '', 0, '')",
+        )
+        .bind(dec24_ts)
+        .bind(project_dir.to_string_lossy().to_string())
+        .execute(&mut m_conn)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO turns (session, turn, blob, user, steps) VALUES (1, 0, '', '', X'')")
+            .execute(&mut m_conn)
+            .await
+            .unwrap();
+
+        // Side chat should be ignored
+        sqlx::query(
+            "INSERT INTO sessions (id, session_id, host, root, title, updated_at, workspace, project, pr_url, side_chat, branches)
+             VALUES (2, 'sess-side', 'local', '', 'Side chat', ?, ?, 0, '', 1, '')",
+        )
+        .bind(dec22_ts)
+        .bind(project_dir.to_string_lossy().to_string())
+        .execute(&mut m_conn)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO turns (session, turn, blob, user, steps) VALUES (2, 0, '', '', X'')")
+            .execute(&mut m_conn)
+            .await
+            .unwrap();
+        m_conn.close().await.unwrap();
+
+        // ai-code-tracking.db has activity on 2026-12-22 for sess-main
+        let tracking_db = root.join("ai-code-tracking.db");
+        let t_opts = SqliteConnectOptions::new()
+            .filename(&tracking_db)
+            .create_if_missing(true);
+        let mut t_conn = SqliteConnection::connect_with(&t_opts).await.unwrap();
+        sqlx::query(
+            "CREATE TABLE ai_code_hashes (
+                hash TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                fileExtension TEXT,
+                fileName TEXT,
+                requestId TEXT,
+                conversationId TEXT,
+                timestamp INTEGER,
+                model TEXT,
+                createdAt INTEGER NOT NULL
+            )",
+        )
+        .execute(&mut t_conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO ai_code_hashes (hash, source, fileName, conversationId, createdAt) VALUES ('h1', 'composer', 'a.rs', 'sess-main', ?)",
+        )
+        .bind(dec22_ts)
+        .execute(&mut t_conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO ai_code_hashes (hash, source, fileName, conversationId, createdAt) VALUES ('h2', 'composer', 'b.rs', 'sess-main', ?)",
+        )
+        .bind(dec22_ts + 10 * 60 * 1000)
+        .execute(&mut t_conn)
+        .await
+        .unwrap();
+        t_conn.close().await.unwrap();
+
+        let source = ActivitySource {
+            id: 20,
+            source_type: "cursor".into(),
+            path: user_dir.to_string_lossy().to_string(),
+            display_name: "Cursor".into(),
+            enabled: true,
+            discovered: false,
+            last_scanned_at: None,
+            last_error: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let date_dec22 = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let evidence = collect_cursor_with_options(
+            &source,
+            date_dec22,
+            &[(project_dir, "My Project".into())],
+            Some(&tracking_db),
+        )
+        .await
+        .unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].source_key, "cursor:sess-main");
+        assert_eq!(evidence[0].project, "My Project");
+        assert!(evidence[0].summary.contains("V3.25.6 fix"));
+        assert!(evidence[0].summary.contains("2 个文件变更"));
+
+        let (start_utc, end_utc) = day_bounds(date_dec22).unwrap();
+        let (dur_sec, sessions) =
+            compute_cursor_duration_with_options(&user_dir, Some(&tracking_db), start_utc, end_utc)
+                .await;
+        assert_eq!(sessions, 1);
+        assert!(dur_sec >= 12 * 60);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn agent_host_daemon_filters_subagents() {
+        let root = test_directory("cursor-agent-host");
+        let user_dir = root.join("Cursor/User");
+        let global_dir = user_dir.join("globalStorage");
+        let host_dir = root.join("daemon");
+        let sess_parent = host_dir.join("sessions/parent-1");
+        let sess_child = host_dir.join("sessions/child-1");
+        fs::create_dir_all(&global_dir).unwrap();
+        fs::create_dir_all(&sess_parent).unwrap();
+        fs::create_dir_all(&sess_child).unwrap();
+
+        let ledger = json!({
+            "targets": {
+                format!("molten-local\0{}", host_dir.join("daemon.sock").display()): {}
+            }
+        });
+        fs::write(
+            global_dir.join("agent-host-import-ledger.json"),
+            ledger.to_string(),
+        )
+        .unwrap();
+
+        let db_opts = SqliteConnectOptions::new()
+            .filename(host_dir.join("data.sqlite"))
+            .create_if_missing(true);
+        let mut conn = SqliteConnection::connect_with(&db_opts).await.unwrap();
+        sqlx::query("CREATE TABLE ItemTable (key TEXT UNIQUE, value BLOB)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO ItemTable (key, value) VALUES ('agentHostDaemon:subagentChild:parent-1:call-1', '\"child-1\"')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+
+        let test_date_ms = Shanghai
+            .with_ymd_and_hms(2026, 1, 5, 14, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        fs::write(
+            sess_parent.join("meta.json"),
+            json!({
+                "sessionId": "parent-1",
+                "title": "Main agent task",
+                "createdAtMs": test_date_ms - 600_000,
+                "updatedAtMs": test_date_ms,
+                "workspacePaths": [root.join("repo").to_string_lossy().to_string()]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            sess_child.join("meta.json"),
+            json!({
+                "sessionId": "child-1",
+                "title": "Subagent task",
+                "createdAtMs": test_date_ms - 300_000,
+                "updatedAtMs": test_date_ms,
+                "workspacePaths": [root.join("repo").to_string_lossy().to_string()]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let source = ActivitySource {
+            id: 21,
+            source_type: "cursor".into(),
+            path: user_dir.to_string_lossy().to_string(),
+            display_name: "Cursor".into(),
+            enabled: true,
+            discovered: false,
+            last_scanned_at: None,
+            last_error: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let evidence = collect_cursor_with_options(
+            &source,
+            NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].source_key, "cursor:parent-1");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn agent_breakdown_ignores_unconfigured_or_disabled_sources() {
+        let root = test_directory("breakdown-strict");
+        let database = Database::open_for_test(root.join("data"), None)
+            .await
+            .unwrap();
+        let monday = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let sunday = NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
+
+        // No enabled cursor or codex sources in DB -> must return empty (no HOME fallback)
+        let stats = compute_agent_breakdown(&database.pool, monday, sunday).await;
+        assert!(stats.is_empty());
+
+        // Disabled codex source -> must still not appear
+        let now = now_string();
+        sqlx::query(
+            "INSERT INTO activity_sources(source_type, path, display_name, enabled, discovered, created_at, updated_at) VALUES('codex', '/nonexistent/codex', 'Codex', 0, 0, ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&database.pool)
+        .await
+        .unwrap();
+        let stats_after = compute_agent_breakdown(&database.pool, monday, sunday).await;
+        assert!(stats_after.is_empty());
+
+        database.pool.close().await;
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn codex_filters_automated_and_guardian_review_sessions() {
+        let root = test_directory("codex-filter");
+        let sessions = root.join("sessions/2026/12/28");
+        fs::create_dir_all(&sessions).unwrap();
+
+        // 1. guardian_review session (should be ignored)
+        let guardian = [
+            json!({"timestamp":"2026-12-28T00:00:00Z","type":"session_meta","payload":{"id":"g-1","cwd":"/ws"}}),
+            json!({"timestamp":"2026-12-28T00:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_attribution":{"turn_trigger":"guardian_review"}}}),
+            json!({"timestamp":"2026-12-28T00:00:02Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"auto review ok"}}),
+        ];
+        fs::write(
+            sessions.join("guardian.jsonl"),
+            guardian.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"),
+        )
+        .unwrap();
+
+        // 2. codex-auto-review model session (should be ignored)
+        let auto_model = [
+            json!({"timestamp":"2026-12-28T00:05:00Z","type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"codex-auto-review"}}}),
+            json!({"timestamp":"2026-12-28T00:05:10Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"model review ok"}}),
+        ];
+        fs::write(
+            sessions.join("auto-model.jsonl"),
+            auto_model.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"),
+        )
+        .unwrap();
+
+        // 3. scheduled_task_setup session (should be ignored)
+        let scheduled = [
+            json!({"timestamp":"2026-12-28T00:10:00Z","type":"event_msg","payload":{"type":"task_started","turn_attribution":{"turn_trigger":"scheduled_task_setup"}}}),
+            json!({"timestamp":"2026-12-28T00:10:10Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"heartbeat ok"}}),
+        ];
+        fs::write(
+            sessions.join("scheduled.jsonl"),
+            scheduled.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"),
+        )
+        .unwrap();
+
+        let source = ActivitySource {
+            id: 30,
+            source_type: "codex".into(),
+            path: root.to_string_lossy().to_string(),
+            display_name: "Codex".into(),
+            enabled: true,
+            discovered: false,
+            last_scanned_at: None,
+            last_error: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let day = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        let evidence = collect_codex(&source, day, &[]).unwrap();
+        assert!(evidence.is_empty());
+
+        let (dur_sec, count) = compute_codex_duration(&root, day, day).await;
+        assert_eq!(dur_sec, 0);
+        assert_eq!(count, 0);
+
         let _ = fs::remove_dir_all(root);
     }
 }

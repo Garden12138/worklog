@@ -7,7 +7,6 @@ import {
   Cpu,
   Download,
   FolderPlus,
-  LoaderCircle,
   Mail,
   Monitor,
   Moon,
@@ -25,6 +24,7 @@ import {
 } from "lucide-react";
 
 import { api } from "../api";
+import { Button } from "../components/Button";
 import type { ConfirmRequest } from "../components/ConfirmDialog";
 import { LlmSettingModal } from "../components/LlmSettingModal";
 import { RecipientMultiSelect } from "../components/RecipientMultiSelect";
@@ -293,15 +293,16 @@ export function SettingsPage(props: {
 
                     <div style={{ display: "flex", gap: 8 }}>
                       {props.setting.provider === "xcli" && (
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          disabled={gatewayChecking}
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          loading={gatewayChecking}
+                          loadingText="检查中..."
+                          icon={<CheckCircle2 size={13} />}
                           onClick={() => void checkGateway(props.setting?.id)}
                         >
-                          {gatewayChecking ? <LoaderCircle className="spin" size={13} /> : <CheckCircle2 size={13} />}
-                          {gatewayChecking ? "检查中..." : "检查环境"}
-                        </button>
+                          检查环境
+                        </Button>
                       )}
                       <button
                         type="button"
@@ -447,10 +448,12 @@ export function SettingsPage(props: {
                           <Sparkles size={13} />
                           按能力智能推荐
                         </button>
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          disabled={isBenchmarking}
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          loading={isBenchmarking}
+                          loadingText="并发实测中..."
+                          icon={<Play size={13} />}
                           onClick={async () => {
                             setIsBenchmarking(true);
                             try {
@@ -460,9 +463,8 @@ export function SettingsPage(props: {
                             }
                           }}
                         >
-                          {isBenchmarking ? <LoaderCircle className="spin" size={13} /> : <Play size={13} />}
-                          {isBenchmarking ? "并发实测中..." : "实测连通与速度并分配"}
-                        </button>
+                          实测连通与速度并分配
+                        </Button>
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
@@ -764,6 +766,8 @@ function DailyCaptureSection(props: {
   });
   const [scanDate, setScanDate] = React.useState(todayShanghai);
   const [isAdding, setIsAdding] = React.useState<ActivitySourceType | null>(null);
+  const [enablingKey, setEnablingKey] = React.useState<string | null>(null);
+  const [isSavingPlan, setIsSavingPlan] = React.useState(false);
   const [isScanning, setIsScanning] = React.useState(false);
   const [evidence, setEvidence] = React.useState<ActivityEvidence[]>([]);
 
@@ -843,13 +847,24 @@ function DailyCaptureSection(props: {
                   <strong>发现本机 {sourceLabel(c.source_type)} 目录</strong>
                   <span className="path-mono">{c.path}</span>
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  onClick={() => void props.onCreateSource({ ...c, enabled: true, discovered: true })}
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={enablingKey === `${c.source_type}-${c.path}`}
+                  loadingText="启用中..."
+                  disabled={enablingKey !== null}
+                  onClick={async () => {
+                    const key = `${c.source_type}-${c.path}`;
+                    setEnablingKey(key);
+                    try {
+                      await props.onCreateSource({ ...c, enabled: true, discovered: true });
+                    } finally {
+                      setEnablingKey(null);
+                    }
+                  }}
                 >
                   确认启用
-                </button>
+                </Button>
               </div>
             ))}
           </div>
@@ -897,16 +912,18 @@ function DailyCaptureSection(props: {
 
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           {(["git", "codex", "cursor"] as ActivitySourceType[]).map((t) => (
-            <button
+            <Button
               key={t}
-              type="button"
-              className="btn btn-secondary btn-sm"
+              variant="secondary"
+              size="sm"
+              loading={isAdding === t}
+              loadingText="添加中..."
               disabled={isAdding !== null}
+              icon={<FolderPlus size={14} />}
               onClick={() => void addDirectories(t)}
             >
-              <FolderPlus size={14} />
-              {isAdding === t ? "添加中..." : `添加 ${sourceLabel(t)}`}
-            </button>
+              {`添加 ${sourceLabel(t)}`}
+            </Button>
           ))}
         </div>
       </section>
@@ -921,9 +938,14 @@ function DailyCaptureSection(props: {
 
         <form
           style={{ display: "flex", alignItems: "flex-end", gap: 12, flexWrap: "wrap" }}
-          onSubmit={(e) => {
+          onSubmit={async (e) => {
             e.preventDefault();
-            void props.onSaveSettings(form);
+            setIsSavingPlan(true);
+            try {
+              await props.onSaveSettings(form);
+            } finally {
+              setIsSavingPlan(false);
+            }
           }}
         >
           <label className="toggle-row" style={{ height: 36 }}>
@@ -944,15 +966,18 @@ function DailyCaptureSection(props: {
               onChange={(e) => setForm({ ...form, run_time: e.target.value })}
             />
           </label>
-          <button
+          <Button
             type="submit"
-            className="btn btn-primary btn-sm"
+            variant="primary"
+            size="sm"
             style={{ height: 36 }}
+            loading={isSavingPlan}
+            loadingText="保存中..."
+            icon={<Save size={14} />}
             disabled={form.enabled && props.sources.every((s) => !s.enabled)}
           >
-            <Save size={14} />
             保存计划
-          </button>
+          </Button>
         </form>
 
         <span className="field-hint">
@@ -970,24 +995,27 @@ function DailyCaptureSection(props: {
             value={scanDate}
             onChange={(e) => setScanDate(e.target.value)}
           />
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={isScanning || props.sources.every((s) => !s.enabled)}
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={isScanning}
+            loadingText="扫描中..."
+            icon={<Play size={13} />}
+            disabled={props.sources.every((s) => !s.enabled)}
             onClick={() => void triggerScan(false)}
           >
-            {isScanning ? <LoaderCircle className="spin" size={13} /> : <Play size={13} />}
-            {isScanning ? "扫描中..." : "立即扫描该日"}
-          </button>
+            立即扫描该日
+          </Button>
           {selectedRun && selectedRun.pending_evidence_count > 0 && (
-            <button
-              type="button"
-              className="btn btn-danger btn-sm"
-              disabled={isScanning}
+            <Button
+              variant="danger"
+              size="sm"
+              loading={isScanning}
+              loadingText="合并中..."
               onClick={() => void triggerScan(true)}
             >
               覆盖并合并待处理来源 ({selectedRun.pending_evidence_count})
-            </button>
+            </Button>
           )}
         </div>
 
@@ -1056,6 +1084,8 @@ function EmailSettingsSection(props: {
     sender_name: ""
   });
   const [testAddress, setTestAddress] = React.useState("");
+  const [isSavingSmtp, setIsSavingSmtp] = React.useState(false);
+  const [isTestingEmail, setIsTestingEmail] = React.useState(false);
 
   React.useEffect(() => {
     if (props.setting) {
@@ -1067,9 +1097,14 @@ function EmailSettingsSection(props: {
   return (
     <form
       className="surface-card settings-section-card"
-      onSubmit={(e) => {
+      onSubmit={async (e) => {
         e.preventDefault();
-        void props.onSave({ ...form, sender_name: form.sender_name?.trim() || null });
+        setIsSavingSmtp(true);
+        try {
+          await props.onSave({ ...form, sender_name: form.sender_name?.trim() || null });
+        } finally {
+          setIsSavingSmtp(false);
+        }
       }}
     >
       <div className="settings-section-head">
@@ -1077,10 +1112,16 @@ function EmailSettingsSection(props: {
           <h2>SMTP 发件邮箱配置</h2>
           <p>密码安全存储在系统钥匙串中，读取仅显示脱敏占位；留空即可保留现有密码。</p>
         </div>
-        <button type="submit" className="btn btn-primary btn-sm">
-          <Save size={14} />
+        <Button
+          type="submit"
+          variant="primary"
+          size="sm"
+          loading={isSavingSmtp}
+          loadingText="保存中..."
+          icon={<Save size={14} />}
+        >
           保存 SMTP
-        </button>
+        </Button>
       </div>
 
       <div className="drawer-form-grid">
@@ -1166,15 +1207,24 @@ function EmailSettingsSection(props: {
           value={testAddress}
           onChange={(e) => setTestAddress(e.target.value)}
         />
-        <button
-          type="button"
-          className="btn btn-secondary btn-sm"
+        <Button
+          variant="secondary"
+          size="sm"
           disabled={!testAddress.trim()}
-          onClick={() => void props.onTest(testAddress.trim())}
+          loading={isTestingEmail}
+          loadingText="发送中..."
+          icon={<Mail size={13} />}
+          onClick={async () => {
+            setIsTestingEmail(true);
+            try {
+              await props.onTest(testAddress.trim());
+            } finally {
+              setIsTestingEmail(false);
+            }
+          }}
         >
-          <Mail size={13} />
           发送测试邮件
-        </button>
+        </Button>
       </div>
     </form>
   );
@@ -1366,6 +1416,7 @@ function ScheduleCard(props: {
   );
   const [form, setForm] = React.useState(() => toForm(props.schedule));
   const [isToggling, setIsToggling] = React.useState(false);
+  const [isSavingSchedule, setIsSavingSchedule] = React.useState(false);
 
   React.useEffect(() => {
     setForm(toForm(props.schedule));
@@ -1393,17 +1444,25 @@ function ScheduleCard(props: {
   return (
     <form
       className={`schedule-card ${props.schedule.enabled ? "enabled" : ""}`}
-      onSubmit={(e) => {
+      onSubmit={async (e) => {
         e.preventDefault();
-        if (!invalid) void props.onSave(props.schedule.report_type, buildPayload(props.schedule.enabled));
+        if (invalid) return;
+        setIsSavingSchedule(true);
+        try {
+          await props.onSave(props.schedule.report_type, buildPayload(props.schedule.enabled));
+        } finally {
+          setIsSavingSchedule(false);
+        }
       }}
     >
       <div className="schedule-card-head">
         <h3>{reportLabels[props.schedule.report_type]}</h3>
-        <button
-          type="button"
-          className={`btn btn-sm ${props.schedule.enabled ? "btn-primary" : "btn-secondary"}`}
-          disabled={invalid || !form.run_time || isToggling}
+        <Button
+          variant={props.schedule.enabled ? "primary" : "secondary"}
+          size="sm"
+          disabled={invalid || !form.run_time || isSavingSchedule}
+          loading={isToggling}
+          loadingText="保存中..."
           onClick={async () => {
             setIsToggling(true);
             try {
@@ -1413,8 +1472,8 @@ function ScheduleCard(props: {
             }
           }}
         >
-          {isToggling ? "保存中..." : props.schedule.enabled ? "已启用" : "已停用"}
-        </button>
+          {props.schedule.enabled ? "已启用" : "已停用"}
+        </Button>
       </div>
 
       <div className="drawer-form-grid">
@@ -1519,10 +1578,17 @@ function ScheduleCard(props: {
         <span className="field-hint tabular">
           下次：{props.schedule.enabled && props.schedule.next_run_at ? formatScheduleDate(props.schedule.next_run_at) : "未安排"}
         </span>
-        <button type="submit" className="btn btn-secondary btn-sm" disabled={invalid || !form.run_time}>
-          <Save size={13} />
+        <Button
+          type="submit"
+          variant="secondary"
+          size="sm"
+          disabled={invalid || !form.run_time || isToggling}
+          loading={isSavingSchedule}
+          loadingText="保存中..."
+          icon={<Save size={13} />}
+        >
           保存
-        </button>
+        </Button>
       </div>
     </form>
   );

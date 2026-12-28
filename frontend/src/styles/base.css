@@ -75,6 +75,10 @@ textarea:focus-visible {
 }
 
 .spin {
+  display: inline-block;
+  flex-shrink: 0;
+  transform-origin: center;
+  will-change: transform;
   animation: spin 0.9s linear infinite;
 }
 
@@ -523,6 +527,10 @@ textarea:focus-visible {
    ============================================================================ */
 
 .btn {
+  position: relative;
+  isolation: isolate;
+  transform: translateZ(0);
+  backface-visibility: hidden;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -535,12 +543,38 @@ textarea:focus-visible {
   font-weight: 550;
   cursor: pointer;
   white-space: nowrap;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
 .btn:disabled {
   opacity: 0.48;
   cursor: not-allowed;
+}
+
+.btn.is-loading,
+.btn.is-loading:disabled {
+  opacity: 0.72;
+  cursor: wait;
+}
+
+.btn-content-grid {
+  display: inline-grid;
+  grid-template-areas: "stack";
+  place-items: center;
+}
+
+.btn-layer {
+  grid-area: stack;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.btn-layer.is-hidden {
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .btn-sm {
@@ -604,6 +638,10 @@ textarea:focus-visible {
 }
 
 .btn-icon {
+  position: relative;
+  isolation: isolate;
+  transform: translateZ(0);
+  backface-visibility: hidden;
   display: inline-flex;
   align-items: center;
   justify-content: center;

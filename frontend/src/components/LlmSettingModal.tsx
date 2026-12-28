@@ -14,6 +14,7 @@ import {
 import { api } from "../api";
 import { providerDefaults, providerLabels } from "../constants";
 import type { LlmSetting, Provider, ProviderModelOption } from "../types";
+import { Button } from "./Button";
 import { Select } from "./Select";
 
 export function LlmSettingModal(props: {
@@ -469,15 +470,16 @@ export function LlmSettingModal(props: {
                     <strong>xcli 本机环境检测</strong>
                     <div className="field-hint">探测已安装的本机 Agent 与路由状态，不发起推理调用。</div>
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    disabled={gatewayChecking}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    loading={gatewayChecking}
+                    loadingText="检测中..."
+                    icon={<CheckCircle2 size={13} />}
                     onClick={() => void handleCheckGateway()}
                   >
-                    {gatewayChecking ? <LoaderCircle className="spin" size={13} /> : <CheckCircle2 size={13} />}
-                    {gatewayChecking ? "检测中..." : "检查环境"}
-                  </button>
+                    检查环境
+                  </Button>
                 </div>
                 {gatewayStatus && <div style={{ fontSize: 12.5 }}>{gatewayStatus}</div>}
               </div>
@@ -489,10 +491,16 @@ export function LlmSettingModal(props: {
           <button type="button" className="btn btn-secondary btn-sm" disabled={isSaving} onClick={props.onClose}>
             取消
           </button>
-          <button type="submit" className="btn btn-primary btn-sm" disabled={isSaving}>
-            {isSaving ? <LoaderCircle className="spin" size={14} /> : <Save size={14} />}
-            {isSaving ? "保存中..." : isEditing ? "保存并应用" : "新增并应用"}
-          </button>
+          <Button
+            type="submit"
+            variant="primary"
+            size="sm"
+            loading={isSaving}
+            loadingText="保存中..."
+            icon={<Save size={14} />}
+          >
+            {isEditing ? "保存并应用" : "新增并应用"}
+          </Button>
         </div>
       </form>
     </div>

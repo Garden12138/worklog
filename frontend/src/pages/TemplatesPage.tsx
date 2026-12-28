@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 
 import { api } from "../api";
+import { Button } from "../components/Button";
 import type { ConfirmRequest } from "../components/ConfirmDialog";
 import { MarkdownPreview } from "../components/MarkdownPreview";
 import { OptimizationDiffDialog } from "../components/OptimizationDiffDialog";
@@ -452,15 +453,17 @@ export function TemplatesPage(props: {
               }
             }}
           />
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={isOptimizing || isImporting || !form.content.trim() || optRequest.trim().length < 2}
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={isImporting || !form.content.trim() || optRequest.trim().length < 2}
+            loading={isOptimizing}
+            loadingText="优化中..."
+            icon={<Sparkles size={13} />}
             onClick={() => void handleOptimize()}
           >
-            {isOptimizing ? <LoaderCircle className="spin" size={13} /> : <Sparkles size={13} />}
-            {isOptimizing ? "优化中..." : "AI 优化模板"}
-          </button>
+            AI 优化模板
+          </Button>
         </div>
 
         <div className="template-actions-footer">
@@ -474,15 +477,17 @@ export function TemplatesPage(props: {
                 删除
               </button>
             )}
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={isSaving || isOptimizing || isImporting}
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={isOptimizing || isImporting}
+              loading={isSaving}
+              loadingText="保存中..."
+              icon={<Save size={14} />}
               onClick={() => void handleSave()}
             >
-              {isSaving ? <LoaderCircle className="spin" size={14} /> : <Save size={14} />}
               {selected ? "保存模板" : "创建模板"}
-            </button>
+            </Button>
           </div>
         </div>
       </section>
@@ -538,15 +543,17 @@ export function TemplatesPage(props: {
               >
                 取消
               </button>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={isImporting || exampleContent.trim().length < 20}
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={exampleContent.trim().length < 20}
+                loading={isImporting}
+                loadingText="正在提炼..."
+                icon={<Sparkles size={14} />}
                 onClick={() => void handleImportExample()}
               >
-                {isImporting ? <LoaderCircle className="spin" size={14} /> : <Sparkles size={14} />}
-                {isImporting ? "正在提炼..." : "生成可复用模板"}
-              </button>
+                生成可复用模板
+              </Button>
             </div>
           </div>
         </div>

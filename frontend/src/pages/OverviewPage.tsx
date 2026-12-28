@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 
 import { api } from "../api";
+import { Button } from "../components/Button";
 import { OnboardingBanner } from "../components/OnboardingBanner";
 import type { DailyWorkStat, MonthWorkLogActivity, WorkReportSummary } from "../types";
 
@@ -217,16 +218,17 @@ export function OverviewPage(props: {
             <Plus size={14} />
             快速记一笔
           </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={props.isCapturing}
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={props.isCapturing}
+            loadingText="采集中..."
+            icon={<Radio size={14} />}
             onClick={props.hasEnabledSources ? props.onRunTodayCapture : props.onGoSources}
             title={props.hasEnabledSources ? "立即扫描并汇总今日 Git 与 Agent 活动" : "前往配置自动采集目录"}
           >
-            <Radio size={14} />
-            {props.isCapturing ? "采集中..." : props.hasEnabledSources ? "采集今日动态" : "配置自动采集"}
-          </button>
+            {props.hasEnabledSources ? "采集今日动态" : "配置自动采集"}
+          </Button>
           <button type="button" className="btn btn-primary btn-sm" onClick={props.onOpenGenerateReport}>
             <FileText size={14} />
             生成报告草稿

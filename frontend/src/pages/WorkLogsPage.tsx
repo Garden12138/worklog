@@ -5,7 +5,6 @@ import {
   ClipboardList,
   Clock,
   GitCommit,
-  LoaderCircle,
   Pencil,
   Plus,
   Radio,
@@ -18,6 +17,7 @@ import {
 } from "lucide-react";
 
 import { api } from "../api";
+import { Button } from "../components/Button";
 import type { ConfirmRequest } from "../components/ConfirmDialog";
 import { Select } from "../components/Select";
 import { WorkLogAiDialogueDialog } from "../components/WorkLogAiDialogueDialog";
@@ -339,14 +339,16 @@ export function WorkLogsPage(props: {
           onChange={(e) => setQuickHours(e.target.value)}
           aria-label="工时"
         />
-        <button
+        <Button
           type="submit"
-          className="btn btn-primary btn-sm"
-          disabled={!quickText.trim() || isQuickSaving}
+          variant="primary"
+          size="sm"
+          disabled={!quickText.trim()}
+          loading={isQuickSaving}
+          icon={<Plus size={13} />}
         >
-          {isQuickSaving ? <LoaderCircle className="spin" size={13} /> : <Plus size={13} />}
           记录
-        </button>
+        </Button>
         <button
           type="button"
           className="btn btn-secondary btn-sm"
@@ -430,10 +432,12 @@ export function WorkLogsPage(props: {
         </div>
 
         <div className="logs-actions-right">
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={props.isCapturing}
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={props.isCapturing}
+            loadingText="采集中..."
+            icon={<Radio size={14} />}
             onClick={() => {
               if (props.hasEnabledSources) {
                 void props.onRunCapture(props.todayStr, false);
@@ -442,9 +446,8 @@ export function WorkLogsPage(props: {
               }
             }}
           >
-            {props.isCapturing ? <LoaderCircle className="spin" size={14} /> : <Radio size={14} />}
-            {props.isCapturing ? "采集中..." : "采集今日"}
-          </button>
+            采集今日
+          </Button>
 
           <button
             type="button"
@@ -625,16 +628,16 @@ export function WorkLogsPage(props: {
                         </button>
 
                         {item.pending_evidence_count > 0 && (
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
+                          <Button
+                            variant="secondary"
+                            size="sm"
                             style={{ height: 26 }}
-                            disabled={props.isCapturing}
+                            loading={props.isCapturing}
+                            icon={<RefreshCw size={12} />}
                             onClick={() => void handleMergePending(item)}
                           >
-                            <RefreshCw size={12} />
                             覆盖并合并 ({item.pending_evidence_count})
-                          </button>
+                          </Button>
                         )}
                       </div>
                     )}
@@ -868,10 +871,16 @@ export function WorkLogsPage(props: {
               >
                 取消
               </button>
-              <button type="submit" className="btn btn-primary btn-sm" disabled={isSavingForm}>
-                {isSavingForm ? <LoaderCircle className="spin" size={14} /> : <Save size={14} />}
+              <Button
+                type="submit"
+                variant="primary"
+                size="sm"
+                loading={isSavingForm}
+                loadingText="保存中..."
+                icon={<Save size={14} />}
+              >
                 {editingId ? "保存修改" : "保存记录"}
-              </button>
+              </Button>
             </div>
           </form>
         </div>
