@@ -5470,6 +5470,9 @@ mod tests {
         let root = test_directory("antigravity");
         let ag_home = root.join(".gemini/antigravity");
         let brain_dir = ag_home.join("brain");
+        #[cfg(windows)]
+        let project_dir = PathBuf::from(r"C:\Users\dev\worklog-proj");
+        #[cfg(not(windows))]
         let project_dir = PathBuf::from("/Users/dev/worklog-proj");
         fs::create_dir_all(&brain_dir).unwrap();
 
