@@ -1,7 +1,7 @@
 export type ReportType = "daily_report" | "weekly_report" | "monthly_report" | "performance_review";
 export type Priority = "low" | "medium" | "high" | "urgent";
 export type Provider = "xcli" | "openai" | "nvidia" | "openrouter" | "minimax" | "bailian";
-export type ActivitySourceType = "git" | "codex" | "cursor";
+export type ActivitySourceType = "git" | "codex" | "cursor" | "antigravity";
 export type EmailSecurity = "starttls" | "ssl";
 export type EmailDeliveryStatus = "pending" | "sent" | "failed";
 export type ScheduleWeekday = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";

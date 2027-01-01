@@ -62,7 +62,7 @@ import type {
 export type SettingsSubTab = "llm" | "capture" | "mail" | "schedules" | "general";
 
 function sourceLabel(t: ActivitySourceType) {
-  return { git: "Git 仓库", codex: "Codex", cursor: "Cursor" }[t];
+  return { git: "Git 仓库", codex: "Codex", cursor: "Cursor", antigravity: "Antigravity" }[t];
 }
 
 function captureStatusBadge(status: DailyCaptureRun["status"]) {
@@ -834,7 +834,7 @@ function DailyCaptureSection(props: {
         <div className="settings-section-head">
           <div>
             <h2>自动采集目录</h2>
-            <p>仅读取本人 Git 提交与已完成的 Codex / Cursor 会话摘要，不上传提示词或完整对话（单日证据上限 64 KiB）。</p>
+            <p>仅读取本人 Git 提交与已完成的 Codex / Cursor / Antigravity 会话摘要，不上传提示词或完整对话（单日证据上限 64 KiB）。</p>
           </div>
           <span className="badge tabular">{props.sources.length} 个来源</span>
         </div>
@@ -911,7 +911,7 @@ function DailyCaptureSection(props: {
         )}
 
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          {(["git", "codex", "cursor"] as ActivitySourceType[]).map((t) => (
+          {(["git", "codex", "cursor", "antigravity"] as ActivitySourceType[]).map((t) => (
             <Button
               key={t}
               variant="secondary"

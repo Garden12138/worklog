@@ -555,6 +555,7 @@
 .dot-sm.other { background: var(--text-faint); }
 .dot-sm.cursor { background: #0ea5e9; }
 .dot-sm.codex { background: var(--success); }
+.dot-sm.antigravity { background: var(--purple); }
 .dot-sm.agent-default { background: var(--purple); }
 
 .agent-stat-list {

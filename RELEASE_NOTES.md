@@ -1,3 +1,20 @@
+### 新增特性与功能优化 (v2.2.2)
+
+#### 1. 新增 Antigravity 活动采集与会话时长统计
+- **全链路数据源接入**：支持自动发现与校验 `~/.gemini/antigravity` 目录（`conversation_summaries.db` 及 `brain` 日志目录），并接入跨天采集与 `evidence_prompt` 工作摘要生成。
+- **隐私安全与噪声过滤**：解析 `transcript` 仅提取最终完成的 `PLANNER_RESPONSE` 答复（不读取 `USER_INPUT` 原文与工具调用中间态），自动过滤子会话（`parent_cid` / `nesting_depth`）、已终止会话与污染的 CLI 自动化任务；无日志时自动降级读取摘要库。
+- **独立时长聚类统计**：新增 `compute_antigravity_duration`，按时间戳聚类计算 Antigravity 活跃会话时长与会话数，并在概览统计中严格仅汇总已启用来源。
+
+#### 2. 升级 Codex 双层数据采集与去重统计
+- **优先读取新版 SQLite 数据库**：兼容 Codex `state_*.sqlite`（`threads` 元数据）与 `thread_history_*.sqlite`（`thread_turns` / 最终答复项），对未被 SQLite 覆盖的线程自动回退至 `sessions` JSONL 日志。
+- **更精准的子会话与自动评审过滤**：自动识别并排除 subagent 关联线程、`agent_role` 子角色及 `codex-auto-review` 等后台评审会话。
+- **唯一会话去重统计**：`compute_agent_breakdown` 改为按 `metadata_json.session_id`（回退 `source_key`）对 Codex 与 Antigravity 会话去重计数，同步升级 `compute_codex_duration` 支持 SQLite + JSONL 双层聚类时长统计。
+
+#### 3. 前端全面支持 Antigravity 配置与展示
+- **类型与界面适配**：`ActivitySourceType` 新增 `antigravity`，在系统设置「自动采集目录」、工作记录来源标签与概览页 Agent 统计列表（含紫色状态圆点）中完整接入 Antigravity。
+
+---
+
 ### 新增特性与功能优化 (v2.2.1)
 
 #### 1. Cursor 与 Codex 活动采集及会话时长统计升级

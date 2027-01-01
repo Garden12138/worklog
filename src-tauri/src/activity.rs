@@ -35,12 +35,12 @@ struct CollectedEvidence {
 }
 
 pub fn validate_source_type(source_type: &str) -> AppResult<()> {
-    if matches!(source_type, "git" | "codex" | "cursor") {
+    if matches!(source_type, "git" | "codex" | "cursor" | "antigravity") {
         Ok(())
     } else {
         Err(AppError::validation(
             "source_type",
-            "source_type must be git, codex, or cursor",
+            "source_type must be git, codex, cursor, or antigravity",
         ))
     }
 }
@@ -169,12 +169,13 @@ pub async fn validate_source(source_type: &str, path: &str) -> AppResult<()> {
             }
         }
         "codex" => {
-            if !path.join("sessions").is_dir()
-                && path.file_name().and_then(|value| value.to_str()) != Some("sessions")
+            if codex_state_dbs(&path).is_empty()
+                && codex_history_dbs(&path).is_empty()
+                && codex_session_roots(&path).is_empty()
             {
                 return Err(AppError::validation(
                     "path",
-                    "A Codex directory must contain a sessions directory",
+                    "A Codex directory must contain state_*.sqlite, thread_history_*.sqlite, or a sessions directory",
                 ));
             }
         }
@@ -187,6 +188,16 @@ pub async fn validate_source(source_type: &str, path: &str) -> AppResult<()> {
                 return Err(AppError::validation(
                     "path",
                     "A Cursor directory must contain workspaceStorage, globalStorage, or molten data",
+                ));
+            }
+        }
+        "antigravity" => {
+            if antigravity_summary_dbs(&path).is_empty()
+                && antigravity_brain_dirs(&path).is_empty()
+            {
+                return Err(AppError::validation(
+                    "path",
+                    "An Antigravity directory must contain conversation_summaries.db or a brain directory",
                 ));
             }
         }
@@ -240,11 +251,25 @@ pub async fn normalize_source_path(source_type: &str, path: &str) -> AppResult<S
 pub fn default_source_candidates(home: &Path) -> Vec<ActivitySourceCandidate> {
     let mut candidates = Vec::new();
     let codex = home.join(".codex");
-    if codex.join("sessions").is_dir() {
+    if !codex_state_dbs(&codex).is_empty()
+        || !codex_history_dbs(&codex).is_empty()
+        || !codex_session_roots(&codex).is_empty()
+    {
         candidates.push(ActivitySourceCandidate {
             source_type: "codex".into(),
             path: codex.to_string_lossy().to_string(),
             display_name: "Codex".into(),
+        });
+    }
+
+    let antigravity = home.join(".gemini/antigravity");
+    if !antigravity_summary_dbs(&antigravity).is_empty()
+        || !antigravity_brain_dirs(&antigravity).is_empty()
+    {
+        candidates.push(ActivitySourceCandidate {
+            source_type: "antigravity".into(),
+            path: antigravity.to_string_lossy().to_string(),
+            display_name: "Antigravity".into(),
         });
     }
 
@@ -573,10 +598,9 @@ async fn collect_source(
         "git" => tokio::task::spawn_blocking(move || collect_git(&source, date))
             .await
             .map_err(|error| AppError::new("git_error", error.to_string()))?,
-        "codex" => tokio::task::spawn_blocking(move || collect_codex(&source, date, &workspaces))
-            .await
-            .map_err(|error| AppError::new("codex_error", error.to_string()))?,
+        "codex" => collect_codex(&source, date, &workspaces).await,
         "cursor" => collect_cursor(&source, date, &workspaces).await,
+        "antigravity" => collect_antigravity(&source, date, &workspaces).await,
         _ => Err(AppError::new("source_error", "Unsupported activity source")),
     }
 }
@@ -796,16 +820,224 @@ fn git_config(path: &Path, key: &str) -> AppResult<String> {
     }
 }
 
-fn is_codex_automated_trigger(trigger: &str) -> bool {
-    let lower = trigger.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "guardian_review"
-            | "scheduled_task_setup"
-            | "automation_heartbeat_scheduled"
-            | "automation_heartbeat_run_now"
-    ) || lower.starts_with("automation_")
-        || lower.starts_with("scheduled_")
+#[derive(Debug, Clone)]
+struct CodexThreadMeta {
+    name: Option<String>,
+    cwd: Option<PathBuf>,
+}
+
+fn sqlite_numbered_dbs(path: &Path, prefix: &str) -> Vec<PathBuf> {
+    let mut dirs = vec![path.to_path_buf()];
+    if path.file_name().and_then(|v| v.to_str()) == Some("sessions") {
+        if let Some(parent) = path.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    let mut found: Vec<(i64, PathBuf)> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let candidate = entry.path();
+            if !candidate.is_file() {
+                continue;
+            }
+            let Some(file_name) = candidate.file_name().and_then(|v| v.to_str()) else {
+                continue;
+            };
+            let Some(rest) = file_name.strip_prefix(prefix) else {
+                continue;
+            };
+            let Some(ver_str) = rest.strip_suffix(".sqlite") else {
+                continue;
+            };
+            let Ok(ver) = ver_str.parse::<i64>() else {
+                continue;
+            };
+            if seen.insert(candidate.clone()) {
+                found.push((ver, candidate));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+fn codex_state_dbs(path: &Path) -> Vec<PathBuf> {
+    sqlite_numbered_dbs(path, "state_")
+}
+
+fn codex_history_dbs(path: &Path) -> Vec<PathBuf> {
+    sqlite_numbered_dbs(path, "thread_history_")
+}
+
+fn codex_session_roots(path: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let child = path.join("sessions");
+    if child.is_dir() && !roots.contains(&child) {
+        roots.push(child);
+    }
+    if path.file_name().and_then(|v| v.to_str()) == Some("sessions")
+        && path.is_dir()
+        && !roots.contains(&path.to_path_buf())
+    {
+        roots.push(path.to_path_buf());
+    }
+    roots
+}
+
+fn is_codex_subagent_source_value(val: &Value) -> bool {
+    val.as_object()
+        .map(|obj| obj.contains_key("subagent"))
+        .unwrap_or(false)
+}
+
+fn is_codex_subagent_source_str(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return is_codex_subagent_source_value(&val);
+    }
+    trimmed.starts_with("{\"subagent\"")
+}
+
+fn extract_codex_agent_message_text(raw: &str) -> Option<String> {
+    let val = serde_json::from_str::<Value>(raw).ok()?;
+    if let Some(text) = val.get("text").and_then(Value::as_str) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    val.get("content")
+        .and_then(response_text)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn format_titled_summary(title: Option<&str>, body: &str) -> String {
+    let body_trimmed = body.trim();
+    let Some(title) = title.map(str::trim).filter(|s| !s.is_empty()) else {
+        return body_trimmed.to_string();
+    };
+    let first_line = body_trimmed.lines().next().unwrap_or("").trim();
+    if first_line == title || body_trimmed.starts_with(title) {
+        body_trimmed.to_string()
+    } else {
+        format!("{title}：{body_trimmed}")
+    }
+}
+
+async fn sqlite_table_exists(conn: &mut SqliteConnection, table: &str) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
+    )
+    .bind(table)
+    .fetch_one(conn)
+    .await
+    .unwrap_or(0)
+        > 0
+}
+
+async fn sqlite_table_columns(conn: &mut SqliteConnection, table: &str) -> HashSet<String> {
+    let sql = format!("PRAGMA table_info({table})");
+    sqlx::query(&sql)
+        .fetch_all(conn)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|row| row.try_get::<String, _>("name").ok())
+        .collect()
+}
+
+async fn load_codex_threads(
+    state_dbs: &[PathBuf],
+) -> (BTreeMap<String, CodexThreadMeta>, HashSet<String>) {
+    let mut thread_map: BTreeMap<String, CodexThreadMeta> = BTreeMap::new();
+    let mut subagent_ids: HashSet<String> = HashSet::new();
+
+    for db_path in state_dbs {
+        let options = SqliteConnectOptions::new()
+            .filename(db_path)
+            .read_only(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let mut conn = match SqliteConnection::connect_with(&options).await {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        if !sqlite_table_exists(&mut conn, "threads").await {
+            continue;
+        }
+        let cols = sqlite_table_columns(&mut conn, "threads").await;
+        if !cols.contains("id") {
+            continue;
+        }
+        let sel = |name: &str| {
+            if cols.contains(name) {
+                name.to_string()
+            } else {
+                format!("NULL AS {name}")
+            }
+        };
+        let sql = format!(
+            "SELECT id, {}, {}, {}, {}, {}, {} FROM threads",
+            sel("source"),
+            sel("cwd"),
+            sel("name"),
+            sel("model"),
+            sel("agent_role"),
+            sel("attached_thread_parent_id"),
+        );
+        let rows = sqlx::query(&sql).fetch_all(&mut conn).await.unwrap_or_default();
+        for row in rows {
+            let Ok(id) = row.try_get::<String, _>("id") else {
+                continue;
+            };
+            let id = id.trim().to_string();
+            if id.is_empty() {
+                continue;
+            }
+            let source_str: String = row.try_get("source").ok().unwrap_or_default();
+            let model: Option<String> = row.try_get("model").ok();
+            let agent_role: Option<String> = row.try_get("agent_role").ok();
+            let parent_id: Option<String> = row.try_get("attached_thread_parent_id").ok();
+
+            let is_subagent = is_codex_subagent_source_str(&source_str)
+                || parent_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || agent_role.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || model.as_deref() == Some("codex-auto-review");
+
+            if is_subagent {
+                subagent_ids.insert(id.clone());
+                thread_map.remove(&id);
+                continue;
+            }
+            if subagent_ids.contains(&id) || thread_map.contains_key(&id) {
+                continue;
+            }
+            let name = row
+                .try_get::<Option<String>, _>("name")
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let cwd = row
+                .try_get::<Option<String>, _>("cwd")
+                .ok()
+                .flatten()
+                .and_then(parse_file_uri_or_path_owned);
+            thread_map.insert(id, CodexThreadMeta { name, cwd });
+        }
+    }
+    (thread_map, subagent_ids)
+}
+
+fn parse_file_uri_or_path_owned(raw: String) -> Option<PathBuf> {
+    parse_file_uri_or_path(&raw)
 }
 
 fn codex_record_turn_trigger(value: &Value) -> Option<&str> {
@@ -850,20 +1082,187 @@ fn is_codex_interactive_event(value: &Value) -> bool {
         && payload.get("type").and_then(Value::as_str) == Some("task_complete")
 }
 
-fn collect_codex(
+async fn collect_codex(
     source: &ActivitySource,
     date: NaiveDate,
     workspaces: &[(PathBuf, String)],
 ) -> AppResult<Vec<CollectedEvidence>> {
-    let base = if Path::new(&source.path).join("sessions").is_dir() {
-        Path::new(&source.path).join("sessions")
-    } else {
-        PathBuf::from(&source.path)
-    };
-    let mut files = Vec::new();
-    collect_files(&base, "jsonl", &mut files)?;
+    let path = Path::new(&source.path);
+    let state_dbs = codex_state_dbs(path);
+    let history_dbs = codex_history_dbs(path);
+    let session_roots = codex_session_roots(path);
+    collect_codex_with_options(
+        source,
+        date,
+        workspaces,
+        &state_dbs,
+        &history_dbs,
+        &session_roots,
+    )
+    .await
+}
+
+async fn collect_codex_with_options(
+    source: &ActivitySource,
+    date: NaiveDate,
+    workspaces: &[(PathBuf, String)],
+    state_dbs: &[PathBuf],
+    history_dbs: &[PathBuf],
+    session_roots: &[PathBuf],
+) -> AppResult<Vec<CollectedEvidence>> {
     let (start, end) = day_bounds(date)?;
+    let start_sec = start.timestamp();
+    let end_sec = end.timestamp();
+    let start_ms = start.timestamp_millis();
+    let end_ms = end.timestamp_millis();
+
+    let (thread_map, subagent_thread_ids) = load_codex_threads(state_dbs).await;
+    let mut sqlite_covered_threads: HashSet<String> = HashSet::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
     let mut result = Vec::new();
+
+    // Layer 1: SQLite thread_history_*.sqlite
+    for db_path in history_dbs {
+        let options = SqliteConnectOptions::new()
+            .filename(db_path)
+            .read_only(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let mut conn = match SqliteConnection::connect_with(&options).await {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        if !sqlite_table_exists(&mut conn, "thread_turns").await
+            || !sqlite_table_exists(&mut conn, "thread_items").await
+        {
+            continue;
+        }
+
+        let covered: Vec<(String,)> =
+            sqlx::query_as("SELECT DISTINCT thread_id FROM thread_turns")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap_or_default();
+        for (tid,) in covered {
+            if !tid.trim().is_empty() {
+                sqlite_covered_threads.insert(tid);
+            }
+        }
+
+        let turns = sqlx::query(
+            "SELECT thread_id, turn_id, completed_at, duration_ms, final_agent_item_id \
+             FROM thread_turns \
+             WHERE status = 'completed' \
+               AND ((completed_at >= ? AND completed_at < ?) OR (completed_at >= ? AND completed_at < ?)) \
+             ORDER BY completed_at, rollout_ordinal",
+        )
+        .bind(start_sec)
+        .bind(end_sec)
+        .bind(start_ms)
+        .bind(end_ms)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap_or_default();
+
+        for row in turns {
+            let Ok(thread_id) = row.try_get::<String, _>("thread_id") else {
+                continue;
+            };
+            let Ok(turn_id) = row.try_get::<String, _>("turn_id") else {
+                continue;
+            };
+            if thread_id.trim().is_empty()
+                || turn_id.trim().is_empty()
+                || subagent_thread_ids.contains(&thread_id)
+            {
+                continue;
+            }
+            let completed_raw: Option<i64> = row.try_get("completed_at").ok();
+            let Some(occurred_at) = completed_raw.and_then(timestamp_from_millis) else {
+                continue;
+            };
+            if occurred_at < start || occurred_at >= end {
+                continue;
+            }
+            let source_key = format!("codex:{thread_id}:{turn_id}");
+            if seen_keys.contains(&source_key) {
+                continue;
+            }
+
+            let final_agent_item_id: Option<String> = row
+                .try_get::<Option<String>, _>("final_agent_item_id")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty());
+
+            let mut answer: Option<String> = None;
+            if let Some(item_id) = final_agent_item_id.as_deref() {
+                if let Ok(Some(item_json)) = sqlx::query_scalar::<_, String>(
+                    "SELECT item_json FROM thread_items \
+                     WHERE thread_id=? AND turn_id=? AND item_id=? AND item_type='agentMessage' LIMIT 1",
+                )
+                .bind(&thread_id)
+                .bind(&turn_id)
+                .bind(item_id)
+                .fetch_optional(&mut conn)
+                .await
+                {
+                    answer = extract_codex_agent_message_text(&item_json);
+                }
+            }
+            if answer.is_none() {
+                let fallback_rows: Vec<(String,)> = sqlx::query_as(
+                    "SELECT item_json FROM thread_items \
+                     WHERE thread_id=? AND turn_id=? AND item_type='agentMessage' \
+                     ORDER BY rollout_ordinal DESC",
+                )
+                .bind(&thread_id)
+                .bind(&turn_id)
+                .fetch_all(&mut conn)
+                .await
+                .unwrap_or_default();
+                for (item_json,) in fallback_rows {
+                    if let Some(text) = extract_codex_agent_message_text(&item_json) {
+                        answer = Some(text);
+                        break;
+                    }
+                }
+            }
+            let Some(answer) = answer else {
+                continue;
+            };
+
+            let meta = thread_map.get(&thread_id);
+            let summary = format_titled_summary(meta.and_then(|m| m.name.as_deref()), &answer);
+            let project = project_for_path(
+                meta.and_then(|m| m.cwd.as_deref()),
+                workspaces,
+                &source.display_name,
+            );
+            let duration_ms: Option<i64> = row.try_get("duration_ms").ok();
+
+            seen_keys.insert(source_key.clone());
+            result.push(CollectedEvidence {
+                source_id: source.id,
+                source_type: "codex".into(),
+                source_key,
+                project,
+                summary: truncate_utf8_bytes(&summary, MAX_SUMMARY_BYTES),
+                occurred_at,
+                metadata: json!({
+                    "session_id": thread_id,
+                    "turn_id": turn_id,
+                    "duration_ms": duration_ms,
+                    "source": "sqlite"
+                }),
+            });
+        }
+    }
+
+    // Layer 2: JSONL fallback for threads not covered by SQLite
+    let mut files = Vec::new();
+    for root in session_roots {
+        let _ = collect_files(&root, "jsonl", &mut files);
+    }
     for file in files {
         if let Ok(modified) = fs::metadata(&file).and_then(|metadata| metadata.modified()) {
             let modified = DateTime::<Utc>::from(modified);
@@ -871,7 +1270,10 @@ fn collect_codex(
                 continue;
             }
         }
-        let reader = BufReader::new(fs::File::open(&file)?);
+        let Ok(fp) = fs::File::open(&file) else {
+            continue;
+        };
+        let reader = BufReader::new(fp);
         let mut session_id = file
             .file_stem()
             .and_then(|value| value.to_str())
@@ -879,8 +1281,7 @@ fn collect_codex(
             .to_string();
         let mut cwd: Option<PathBuf> = None;
         let mut final_answer: Option<String> = None;
-        let mut is_auto_review = false;
-        let mut current_turn_automated = false;
+        let mut is_excluded = false;
         let mut file_evidence = Vec::new();
         for line in reader.lines() {
             let Ok(line) = line else { continue };
@@ -888,7 +1289,7 @@ fn collect_codex(
                 continue;
             };
             if is_codex_auto_review_model(&value) {
-                is_auto_review = true;
+                is_excluded = true;
                 break;
             }
             let record_type = value
@@ -897,12 +1298,25 @@ fn collect_codex(
                 .unwrap_or_default();
             let payload = value.get("payload").unwrap_or(&Value::Null);
             if record_type == "session_meta" {
-                if let Some(value) = payload
+                if payload
+                    .get("source")
+                    .is_some_and(is_codex_subagent_source_value)
+                {
+                    is_excluded = true;
+                    break;
+                }
+                if let Some(val) = payload
                     .get("session_id")
                     .or_else(|| payload.get("id"))
                     .and_then(Value::as_str)
                 {
-                    session_id = value.to_string();
+                    session_id = val.to_string();
+                }
+                if subagent_thread_ids.contains(&session_id)
+                    || sqlite_covered_threads.contains(&session_id)
+                {
+                    is_excluded = true;
+                    break;
                 }
                 cwd = payload
                     .get("cwd")
@@ -913,28 +1327,19 @@ fn collect_codex(
             {
                 if let Some(trigger) = codex_record_turn_trigger(&value) {
                     if trigger.eq_ignore_ascii_case("guardian_review") {
-                        is_auto_review = true;
+                        is_excluded = true;
                         break;
                     }
-                    current_turn_automated = is_codex_automated_trigger(trigger);
-                } else {
-                    current_turn_automated = false;
                 }
             } else if record_type == "response_item"
                 && payload.get("type").and_then(Value::as_str) == Some("message")
                 && payload.get("role").and_then(Value::as_str) == Some("assistant")
                 && payload.get("phase").and_then(Value::as_str) == Some("final_answer")
             {
-                if !current_turn_automated {
-                    final_answer = response_text(payload.get("content").unwrap_or(&Value::Null));
-                }
+                final_answer = response_text(payload.get("content").unwrap_or(&Value::Null));
             } else if record_type == "event_msg"
                 && payload.get("type").and_then(Value::as_str) == Some("task_complete")
             {
-                if current_turn_automated {
-                    final_answer = None;
-                    continue;
-                }
                 let Some(occurred_at) = record_timestamp(&value) else {
                     continue;
                 };
@@ -955,19 +1360,456 @@ fn collect_codex(
                     .and_then(Value::as_i64)
                     .map(|value| value.to_string())
                     .unwrap_or_else(|| occurred_at.timestamp_millis().to_string());
+                let source_key = format!("codex:{session_id}:{ordinal}");
                 file_evidence.push(CollectedEvidence {
                     source_id: source.id,
                     source_type: "codex".into(),
-                    source_key: format!("codex:{session_id}:{ordinal}"),
+                    source_key,
                     project: project_for_path(cwd.as_deref(), workspaces, &source.display_name),
                     summary: truncate_utf8_bytes(&summary, MAX_SUMMARY_BYTES),
                     occurred_at,
-                    metadata: json!({"session_id": session_id}),
+                    metadata: json!({"session_id": session_id, "source": "jsonl"}),
                 });
             }
         }
-        if !is_auto_review {
-            result.extend(file_evidence);
+        if !is_excluded
+            && !subagent_thread_ids.contains(&session_id)
+            && !sqlite_covered_threads.contains(&session_id)
+        {
+            for item in file_evidence {
+                if seen_keys.insert(item.source_key.clone()) {
+                    result.push(item);
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[derive(Debug, Clone)]
+struct AntigravitySummaryRow {
+    conversation_id: String,
+    title: String,
+    last_modified_time: Option<DateTime<Utc>>,
+    last_user_input_time: Option<DateTime<Utc>>,
+    workspace_uris: Vec<String>,
+    status: String,
+}
+
+fn antigravity_summary_dbs(path: &Path) -> Vec<PathBuf> {
+    let mut dbs = Vec::new();
+    let mut candidates = vec![
+        path.join("conversation_summaries.db"),
+        path.join("antigravity/conversation_summaries.db"),
+    ];
+    if path.file_name().and_then(|v| v.to_str()) == Some("brain") {
+        if let Some(parent) = path.parent() {
+            candidates.push(parent.join("conversation_summaries.db"));
+        }
+    }
+    for candidate in candidates {
+        if candidate.is_file() && !dbs.contains(&candidate) {
+            dbs.push(candidate);
+        }
+    }
+    dbs
+}
+
+fn antigravity_brain_dirs(path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut candidates = vec![path.join("brain"), path.join("antigravity/brain")];
+    if path.file_name().and_then(|v| v.to_str()) == Some("brain") && path.is_dir() {
+        candidates.push(path.to_path_buf());
+    }
+    if let Some(parent) = path.parent() {
+        candidates.push(parent.join("brain"));
+    }
+    for candidate in candidates {
+        if candidate.is_dir() && !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+    dirs
+}
+
+fn parse_antigravity_datetime(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    let normalized = trimmed.replacen(' ', "T", 1);
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&normalized) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S"))
+        .ok()
+        .map(|ndt| ndt.and_utc())
+}
+
+fn is_antigravity_polluted_cli(
+    source: &str,
+    app_data_dir: &str,
+    title: &str,
+    workspace_uris: &[String],
+) -> bool {
+    let is_cli = app_data_dir.trim() == "antigravity-cli"
+        || source.trim() == "CORTEX_TRAJECTORY_SOURCE_CLI";
+    if !is_cli {
+        return false;
+    }
+    if title.trim().is_empty() && workspace_uris.is_empty() {
+        return true;
+    }
+    workspace_uris.iter().any(|uri| {
+        let lower = uri.to_ascii_lowercase();
+        lower.contains("/.xcli/tasks")
+            || lower.contains("\\.xcli\\tasks")
+            || lower.contains("/tmp/")
+            || lower.contains("/private/tmp/")
+            || lower.contains("/var/folders/")
+            || lower.contains("appdata/local/temp")
+            || lower.contains("appdata\\local\\temp")
+    })
+}
+
+fn parse_workspace_uris(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .filter(|s| !s.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn find_antigravity_transcript(brain_dirs: &[PathBuf], conversation_id: &str) -> Option<PathBuf> {
+    for dir in brain_dirs {
+        let candidate = dir
+            .join(conversation_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+async fn load_antigravity_summaries(summary_dbs: &[PathBuf]) -> Vec<AntigravitySummaryRow> {
+    let mut map: BTreeMap<String, AntigravitySummaryRow> = BTreeMap::new();
+    for db_path in summary_dbs {
+        let options = SqliteConnectOptions::new()
+            .filename(db_path)
+            .read_only(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let mut conn = match SqliteConnection::connect_with(&options).await {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        if !sqlite_table_exists(&mut conn, "conversation_summaries").await {
+            continue;
+        }
+        let cols = sqlite_table_columns(&mut conn, "conversation_summaries").await;
+        if !cols.contains("conversation_id") {
+            continue;
+        }
+        let sel = |name: &str| {
+            if cols.contains(name) {
+                name.to_string()
+            } else {
+                format!("NULL AS {name}")
+            }
+        };
+        let sql = format!(
+            "SELECT conversation_id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM conversation_summaries",
+            sel("title"),
+            sel("step_count"),
+            sel("last_modified_time"),
+            sel("last_user_input_time"),
+            sel("workspace_uris"),
+            sel("status"),
+            sel("source"),
+            sel("parent_conversation_id"),
+            sel("nesting_depth"),
+            sel("killed"),
+            sel("app_data_dir"),
+        );
+        let rows = sqlx::query(&sql)
+            .fetch_all(&mut conn)
+            .await
+            .unwrap_or_default();
+        for row in rows {
+            let Ok(cid) = row.try_get::<String, _>("conversation_id") else {
+                continue;
+            };
+            let cid = cid.trim().to_string();
+            if cid.is_empty() || map.contains_key(&cid) {
+                continue;
+            }
+            let parent_cid: String = row
+                .try_get::<Option<String>, _>("parent_conversation_id")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if !parent_cid.trim().is_empty() {
+                continue;
+            }
+            let nesting_depth: i64 = row
+                .try_get::<Option<i64>, _>("nesting_depth")
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+            if nesting_depth != 0 {
+                continue;
+            }
+            let killed: i64 = row
+                .try_get::<i64, _>("killed")
+                .or_else(|_| row.try_get::<f64, _>("killed").map(|v| v as i64))
+                .or_else(|_| {
+                    row.try_get::<String, _>("killed").map(|s| {
+                        let t = s.trim();
+                        if t == "1" || t.eq_ignore_ascii_case("true") {
+                            1
+                        } else {
+                            0
+                        }
+                    })
+                })
+                .unwrap_or(0);
+            if killed != 0 {
+                continue;
+            }
+            let step_count: i64 = row
+                .try_get::<Option<i64>, _>("step_count")
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+            if step_count <= 0 {
+                continue;
+            }
+            let title: String = row
+                .try_get::<Option<String>, _>("title")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let ws_raw: String = row
+                .try_get::<Option<String>, _>("workspace_uris")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let workspace_uris = parse_workspace_uris(&ws_raw);
+            let source_col: String = row
+                .try_get::<Option<String>, _>("source")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let app_data_dir: String = row
+                .try_get::<Option<String>, _>("app_data_dir")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if is_antigravity_polluted_cli(&source_col, &app_data_dir, &title, &workspace_uris) {
+                continue;
+            }
+            let last_modified_time = row
+                .try_get::<Option<String>, _>("last_modified_time")
+                .ok()
+                .flatten()
+                .and_then(|s| parse_antigravity_datetime(&s));
+            let last_user_input_time = row
+                .try_get::<Option<String>, _>("last_user_input_time")
+                .ok()
+                .flatten()
+                .and_then(|s| parse_antigravity_datetime(&s));
+            let status: String = row
+                .try_get::<Option<String>, _>("status")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            map.insert(
+                cid.clone(),
+                AntigravitySummaryRow {
+                    conversation_id: cid,
+                    title,
+                    last_modified_time,
+                    last_user_input_time,
+                    workspace_uris,
+                    status,
+                },
+            );
+        }
+    }
+    map.into_values().collect()
+}
+
+fn extract_antigravity_transcript_turns(
+    path: &Path,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Vec<(i64, DateTime<Utc>, String)> {
+    let Ok(file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    let mut turns = Vec::new();
+    let mut pending_final: Option<(i64, DateTime<Utc>, String)> = None;
+
+    for line in reader.lines() {
+        let Ok(line) = line else { continue };
+        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let step_type = val.get("type").and_then(Value::as_str).unwrap_or_default();
+        if step_type == "USER_INPUT" {
+            if let Some(turn) = pending_final.take() {
+                if turn.1 >= start && turn.1 < end {
+                    turns.push(turn);
+                }
+            }
+            // Never read USER_INPUT.content
+            continue;
+        }
+        if step_type == "PLANNER_RESPONSE" {
+            let has_tool_calls = val
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .map(|arr| !arr.is_empty())
+                .unwrap_or(false);
+            if has_tool_calls {
+                continue;
+            }
+            let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+            if !status.is_empty() && status != "DONE" {
+                continue;
+            }
+            let Some(content) = val
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(created_at) = val
+                .get("created_at")
+                .and_then(Value::as_str)
+                .and_then(parse_antigravity_datetime)
+            else {
+                continue;
+            };
+            let step_index = val.get("step_index").and_then(Value::as_i64).unwrap_or(0);
+            pending_final = Some((step_index, created_at, content.to_string()));
+        }
+    }
+    if let Some(turn) = pending_final.take() {
+        if turn.1 >= start && turn.1 < end {
+            turns.push(turn);
+        }
+    }
+    turns
+}
+
+async fn collect_antigravity(
+    source: &ActivitySource,
+    date: NaiveDate,
+    workspaces: &[(PathBuf, String)],
+) -> AppResult<Vec<CollectedEvidence>> {
+    let path = Path::new(&source.path);
+    let summary_dbs = antigravity_summary_dbs(path);
+    let brain_dirs = antigravity_brain_dirs(path);
+    collect_antigravity_with_options(source, date, workspaces, &summary_dbs, &brain_dirs).await
+}
+
+async fn collect_antigravity_with_options(
+    source: &ActivitySource,
+    date: NaiveDate,
+    workspaces: &[(PathBuf, String)],
+    summary_dbs: &[PathBuf],
+    brain_dirs: &[PathBuf],
+) -> AppResult<Vec<CollectedEvidence>> {
+    let (start, end) = day_bounds(date)?;
+    let prune_cutoff = start - Duration::days(1);
+    let summaries = load_antigravity_summaries(summary_dbs).await;
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut result = Vec::new();
+
+    for row in summaries {
+        if let Some(lm) = row.last_modified_time {
+            if lm < prune_cutoff {
+                continue;
+            }
+        }
+        let ws_path = row
+            .workspace_uris
+            .iter()
+            .find_map(|uri| parse_file_uri_or_path(uri));
+        let project = project_for_path(ws_path.as_deref(), workspaces, &source.display_name);
+        let title_trimmed = row.title.trim();
+
+        if let Some(transcript_path) = find_antigravity_transcript(brain_dirs, &row.conversation_id)
+        {
+            if let Ok(modified) =
+                fs::metadata(&transcript_path).and_then(|metadata| metadata.modified())
+            {
+                if DateTime::<Utc>::from(modified) < prune_cutoff {
+                    continue;
+                }
+            }
+            let turns = extract_antigravity_transcript_turns(&transcript_path, start, end);
+            for (step_index, occurred_at, content) in turns {
+                let source_key = format!("antigravity:{}:{}", row.conversation_id, step_index);
+                if !seen_keys.insert(source_key.clone()) {
+                    continue;
+                }
+                let summary = format_titled_summary(Some(title_trimmed), &content);
+                result.push(CollectedEvidence {
+                    source_id: source.id,
+                    source_type: "antigravity".into(),
+                    source_key,
+                    project: project.clone(),
+                    summary: truncate_utf8_bytes(&summary, MAX_SUMMARY_BYTES),
+                    occurred_at,
+                    metadata: json!({
+                        "session_id": row.conversation_id,
+                        "step_index": step_index,
+                        "title": title_trimmed,
+                        "source": "transcript"
+                    }),
+                });
+            }
+        } else if row.status == "CASCADE_RUN_STATUS_IDLE" && !title_trimmed.is_empty() {
+            if let Some(occurred_at) = row.last_modified_time {
+                if occurred_at >= start && occurred_at < end {
+                    let source_key = format!("antigravity:{}", row.conversation_id);
+                    if seen_keys.insert(source_key.clone()) {
+                        result.push(CollectedEvidence {
+                            source_id: source.id,
+                            source_type: "antigravity".into(),
+                            source_key,
+                            project,
+                            summary: truncate_utf8_bytes(title_trimmed, MAX_SUMMARY_BYTES),
+                            occurred_at,
+                            metadata: json!({
+                                "session_id": row.conversation_id,
+                                "title": title_trimmed,
+                                "source": "summary_db"
+                            }),
+                        });
+                    }
+                }
+            }
         }
     }
     Ok(result)
@@ -1986,6 +2828,7 @@ fn evidence_prompt(evidence: &[ActivityEvidence]) -> String {
                 "git" => "代码提交",
                 "codex" => "开发任务",
                 "cursor" => "开发任务",
+                "antigravity" => "开发任务",
                 _ => "开发活动",
             };
             output.push_str(&format!("- [{kind}] {repo_tag}{clean}\n"));
@@ -2416,7 +3259,7 @@ pub async fn compute_agent_breakdown(
     let sunday_str = sunday.format("%Y-%m-%d").to_string();
 
     let sources: Vec<(i64, String, String, String)> = sqlx::query_as(
-        "SELECT id, source_type, display_name, path FROM activity_sources WHERE source_type IN ('cursor', 'codex') AND enabled=1 ORDER BY id",
+        "SELECT id, source_type, display_name, path FROM activity_sources WHERE source_type IN ('cursor', 'codex', 'antigravity') AND enabled=1 ORDER BY id",
     )
     .fetch_all(pool)
     .await
@@ -2424,14 +3267,26 @@ pub async fn compute_agent_breakdown(
 
     let mut cursor_paths: Vec<PathBuf> = Vec::new();
     let mut codex_paths: Vec<PathBuf> = Vec::new();
+    let mut antigravity_paths: Vec<PathBuf> = Vec::new();
     for (_, st, _, p) in &sources {
         let pb = PathBuf::from(p);
-        if st == "cursor" {
-            if !cursor_paths.contains(&pb) {
-                cursor_paths.push(pb);
+        match st.as_str() {
+            "cursor" => {
+                if !cursor_paths.contains(&pb) {
+                    cursor_paths.push(pb);
+                }
             }
-        } else if st == "codex" && !codex_paths.contains(&pb) {
-            codex_paths.push(pb);
+            "codex" => {
+                if !codex_paths.contains(&pb) {
+                    codex_paths.push(pb);
+                }
+            }
+            "antigravity" => {
+                if !antigravity_paths.contains(&pb) {
+                    antigravity_paths.push(pb);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2483,8 +3338,11 @@ pub async fn compute_agent_breakdown(
     // 2. Codex
     if !codex_paths.is_empty() {
         let evidence_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM activity_evidence WHERE source_type='codex' AND (activity_date BETWEEN ? AND ?)",
+            "SELECT COUNT(DISTINCT COALESCE(NULLIF(json_extract(metadata_json, '$.session_id'), ''), source_key)) \
+             FROM activity_evidence \
+             WHERE source_type=? AND (activity_date BETWEEN ? AND ?)",
         )
+        .bind("codex")
         .bind(&monday_str)
         .bind(&sunday_str)
         .fetch_one(pool)
@@ -2511,6 +3369,46 @@ pub async fn compute_agent_breakdown(
         let formatted = format_hours_and_mins(final_hours, total_duration_sec);
         stats.push(crate::models::AgentSessionStat {
             agent: "Codex".to_string(),
+            session_count: final_count,
+            duration_hours: final_hours,
+            formatted_duration: formatted,
+        });
+    }
+
+    // 3. Antigravity
+    if !antigravity_paths.is_empty() {
+        let evidence_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT COALESCE(NULLIF(json_extract(metadata_json, '$.session_id'), ''), source_key)) \
+             FROM activity_evidence \
+             WHERE source_type=? AND (activity_date BETWEEN ? AND ?)",
+        )
+        .bind("antigravity")
+        .bind(&monday_str)
+        .bind(&sunday_str)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+
+        let mut total_duration_sec: i64 = 0;
+        let mut total_detected_sessions: usize = 0;
+        for ap in &antigravity_paths {
+            let (duration_sec, detected_sessions) =
+                compute_antigravity_duration(ap, monday, sunday).await;
+            total_duration_sec += duration_sec;
+            total_detected_sessions += detected_sessions;
+        }
+        let final_count = evidence_count.max(total_detected_sessions as i64);
+        let final_hours = if total_duration_sec > 0 {
+            (total_duration_sec as f64 / 3600.0 * 10.0).round() / 10.0
+        } else if final_count > 0 {
+            ((final_count as f64 * 0.3) * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+
+        let formatted = format_hours_and_mins(final_hours, total_duration_sec);
+        stats.push(crate::models::AgentSessionStat {
+            agent: "Antigravity".to_string(),
             session_count: final_count,
             duration_hours: final_hours,
             formatted_duration: formatted,
@@ -2722,15 +3620,6 @@ async fn compute_codex_duration(
     monday: NaiveDate,
     sunday: NaiveDate,
 ) -> (i64, usize) {
-    let sessions_dir = if codex_dir.join("sessions").is_dir() {
-        codex_dir.join("sessions")
-    } else {
-        codex_dir.to_path_buf()
-    };
-    if !sessions_dir.is_dir() {
-        return (0, 0);
-    }
-
     let (start_utc, _) = match day_bounds(monday) {
         Ok(b) => b,
         Err(_) => return (0, 0),
@@ -2739,11 +3628,136 @@ async fn compute_codex_duration(
         Ok(b) => b,
         Err(_) => return (0, 0),
     };
+    let state_dbs = codex_state_dbs(codex_dir);
+    let history_dbs = codex_history_dbs(codex_dir);
+    let session_roots = codex_session_roots(codex_dir);
+    compute_codex_duration_with_options(
+        &state_dbs,
+        &history_dbs,
+        &session_roots,
+        start_utc,
+        end_utc,
+    )
+    .await
+}
 
+async fn compute_codex_duration_with_options(
+    state_dbs: &[PathBuf],
+    history_dbs: &[PathBuf],
+    session_roots: &[PathBuf],
+    start_utc: DateTime<Utc>,
+    end_utc: DateTime<Utc>,
+) -> (i64, usize) {
+    let start_sec = start_utc.timestamp();
+    let end_sec = end_utc.timestamp();
+    let start_ms = start_utc.timestamp_millis();
+    let end_ms = end_utc.timestamp_millis();
+
+    let (_, subagent_thread_ids) = load_codex_threads(state_dbs).await;
+    let mut sqlite_covered_threads: HashSet<String> = HashSet::new();
     let mut timestamps: Vec<DateTime<Utc>> = Vec::new();
-    let mut active_sessions: usize = 0;
+    let mut session_ids: HashSet<String> = HashSet::new();
+
+    // Layer 1: SQLite thread_turns / thread_items
+    for db_path in history_dbs {
+        let options = SqliteConnectOptions::new()
+            .filename(db_path)
+            .read_only(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let mut conn = match SqliteConnection::connect_with(&options).await {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        if !sqlite_table_exists(&mut conn, "thread_turns").await {
+            continue;
+        }
+        let covered: Vec<(String,)> =
+            sqlx::query_as("SELECT DISTINCT thread_id FROM thread_turns")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap_or_default();
+        for (tid,) in covered {
+            if !tid.trim().is_empty() {
+                sqlite_covered_threads.insert(tid);
+            }
+        }
+
+        let turn_rows = sqlx::query(
+            "SELECT thread_id, started_at, completed_at FROM thread_turns \
+             WHERE ((started_at >= ? AND started_at <= ?) OR (started_at >= ? AND started_at <= ?) \
+                    OR (completed_at >= ? AND completed_at <= ?) OR (completed_at >= ? AND completed_at <= ?))",
+        )
+        .bind(start_sec)
+        .bind(end_sec)
+        .bind(start_ms)
+        .bind(end_ms)
+        .bind(start_sec)
+        .bind(end_sec)
+        .bind(start_ms)
+        .bind(end_ms)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap_or_default();
+
+        for row in turn_rows {
+            let Ok(thread_id) = row.try_get::<String, _>("thread_id") else {
+                continue;
+            };
+            if thread_id.trim().is_empty() || subagent_thread_ids.contains(&thread_id) {
+                continue;
+            }
+            let mut matched = false;
+            for col in ["started_at", "completed_at"] {
+                if let Some(raw) = row.try_get::<Option<i64>, _>(col).ok().flatten() {
+                    if let Some(dt) = timestamp_from_millis(raw) {
+                        if dt >= start_utc && dt <= end_utc {
+                            timestamps.push(dt);
+                            matched = true;
+                        }
+                    }
+                }
+            }
+            if matched {
+                session_ids.insert(thread_id);
+            }
+        }
+
+        if sqlite_table_exists(&mut conn, "thread_items").await {
+            let item_rows = sqlx::query(
+                "SELECT thread_id, created_at_ms FROM thread_items \
+                 WHERE created_at_ms >= ? AND created_at_ms <= ?",
+            )
+            .bind(start_ms)
+            .bind(end_ms)
+            .fetch_all(&mut conn)
+            .await
+            .unwrap_or_default();
+
+            for row in item_rows {
+                let Ok(thread_id) = row.try_get::<String, _>("thread_id") else {
+                    continue;
+                };
+                if thread_id.trim().is_empty() || subagent_thread_ids.contains(&thread_id) {
+                    continue;
+                }
+                if let Some(ts_ms) = row.try_get::<Option<i64>, _>("created_at_ms").ok().flatten()
+                {
+                    if let Some(dt) = timestamp_from_millis(ts_ms) {
+                        if dt >= start_utc && dt <= end_utc {
+                            timestamps.push(dt);
+                            session_ids.insert(thread_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Layer 2: JSONL fallback for threads not covered by SQLite
     let mut files = Vec::new();
-    let _ = collect_files(&sessions_dir, "jsonl", &mut files);
+    for root in session_roots {
+        let _ = collect_files(&root, "jsonl", &mut files);
+    }
 
     for file in files {
         if let Ok(metadata) = fs::metadata(&file) {
@@ -2758,8 +3772,12 @@ async fn compute_codex_duration(
             continue;
         };
         let reader = BufReader::new(f);
-        let mut is_auto_review = false;
-        let mut current_turn_automated = false;
+        let mut session_id = file
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("session")
+            .to_string();
+        let mut is_excluded = false;
         let mut file_timestamps: Vec<DateTime<Utc>> = Vec::new();
         for line in reader.lines() {
             let Ok(l) = line else { continue };
@@ -2767,26 +3785,46 @@ async fn compute_codex_duration(
                 continue;
             };
             if is_codex_auto_review_model(&v) {
-                is_auto_review = true;
+                is_excluded = true;
                 break;
             }
             let record_type = v.get("type").and_then(Value::as_str).unwrap_or_default();
             let payload = v.get("payload").unwrap_or(&Value::Null);
+            if record_type == "session_meta" {
+                if payload
+                    .get("source")
+                    .is_some_and(is_codex_subagent_source_value)
+                {
+                    is_excluded = true;
+                    break;
+                }
+                if let Some(val) = payload
+                    .get("session_id")
+                    .or_else(|| payload.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    session_id = val.to_string();
+                }
+                if subagent_thread_ids.contains(&session_id)
+                    || sqlite_covered_threads.contains(&session_id)
+                {
+                    is_excluded = true;
+                    break;
+                }
+                continue;
+            }
             if record_type == "event_msg"
                 && payload.get("type").and_then(Value::as_str) == Some("task_started")
             {
                 if let Some(trigger) = codex_record_turn_trigger(&v) {
                     if trigger.eq_ignore_ascii_case("guardian_review") {
-                        is_auto_review = true;
+                        is_excluded = true;
                         break;
                     }
-                    current_turn_automated = is_codex_automated_trigger(trigger);
-                } else {
-                    current_turn_automated = false;
                 }
                 continue;
             }
-            if current_turn_automated || !is_codex_interactive_event(&v) {
+            if !is_codex_interactive_event(&v) {
                 continue;
             }
             if let Some(ts) = record_timestamp(&v) {
@@ -2795,14 +3833,107 @@ async fn compute_codex_duration(
                 }
             }
         }
-        if !is_auto_review && !file_timestamps.is_empty() {
-            active_sessions += 1;
+        if !is_excluded
+            && !file_timestamps.is_empty()
+            && !subagent_thread_ids.contains(&session_id)
+            && !sqlite_covered_threads.contains(&session_id)
+        {
+            session_ids.insert(session_id);
             timestamps.extend(file_timestamps);
         }
     }
 
     let (total_sec, clusters) = cluster_timestamps_duration(&mut timestamps);
-    (total_sec, active_sessions.max(clusters))
+    (total_sec, session_ids.len().max(clusters))
+}
+
+async fn compute_antigravity_duration(
+    antigravity_dir: &Path,
+    monday: NaiveDate,
+    sunday: NaiveDate,
+) -> (i64, usize) {
+    let (start_utc, _) = match day_bounds(monday) {
+        Ok(b) => b,
+        Err(_) => return (0, 0),
+    };
+    let (_, end_utc) = match day_bounds(sunday) {
+        Ok(b) => b,
+        Err(_) => return (0, 0),
+    };
+    let summary_dbs = antigravity_summary_dbs(antigravity_dir);
+    let brain_dirs = antigravity_brain_dirs(antigravity_dir);
+    compute_antigravity_duration_with_options(&summary_dbs, &brain_dirs, start_utc, end_utc).await
+}
+
+async fn compute_antigravity_duration_with_options(
+    summary_dbs: &[PathBuf],
+    brain_dirs: &[PathBuf],
+    start_utc: DateTime<Utc>,
+    end_utc: DateTime<Utc>,
+) -> (i64, usize) {
+    let prune_cutoff = start_utc - Duration::days(1);
+    let summaries = load_antigravity_summaries(summary_dbs).await;
+    let mut timestamps: Vec<DateTime<Utc>> = Vec::new();
+    let mut session_ids: HashSet<String> = HashSet::new();
+
+    for row in summaries {
+        if let Some(lm) = row.last_modified_time {
+            if lm < prune_cutoff {
+                continue;
+            }
+        }
+        if let Some(transcript_path) = find_antigravity_transcript(brain_dirs, &row.conversation_id)
+        {
+            if let Ok(modified) =
+                fs::metadata(&transcript_path).and_then(|metadata| metadata.modified())
+            {
+                if DateTime::<Utc>::from(modified) < prune_cutoff {
+                    continue;
+                }
+            }
+            let Ok(file) = fs::File::open(&transcript_path) else {
+                continue;
+            };
+            let reader = BufReader::new(file);
+            let mut matched = false;
+            for line in reader.lines() {
+                let Ok(line) = line else { continue };
+                let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let step_type = val.get("type").and_then(Value::as_str).unwrap_or_default();
+                if step_type != "USER_INPUT" && step_type != "PLANNER_RESPONSE" {
+                    continue;
+                }
+                if let Some(ts) = val
+                    .get("created_at")
+                    .and_then(Value::as_str)
+                    .and_then(parse_antigravity_datetime)
+                {
+                    if ts >= start_utc && ts <= end_utc {
+                        timestamps.push(ts);
+                        matched = true;
+                    }
+                }
+            }
+            if matched {
+                session_ids.insert(row.conversation_id);
+            }
+        } else if let Some(lm) = row.last_modified_time {
+            if lm >= start_utc && lm <= end_utc {
+                session_ids.insert(row.conversation_id);
+                timestamps.push(lm);
+                if let Some(lu) = row.last_user_input_time {
+                    if lu >= start_utc && lu <= end_utc {
+                        timestamps.push(lu);
+                    }
+                }
+            }
+        }
+    }
+
+    let (total_sec, clusters) = cluster_timestamps_duration(&mut timestamps);
+    (total_sec, session_ids.len().max(clusters))
 }
 
 fn format_hours_and_mins(hours: f64, seconds: i64) -> String {
@@ -3055,8 +4186,8 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
-    #[test]
-    fn codex_requires_task_complete_and_only_keeps_final_answer() {
+    #[tokio::test]
+    async fn codex_requires_task_complete_and_only_keeps_final_answer() {
         let root = test_directory("codex");
         let sessions = root.join("sessions/2026/09/17");
         fs::create_dir_all(&sessions).unwrap();
@@ -3086,12 +4217,15 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        let evidence =
-            collect_codex(&source, NaiveDate::from_ymd_opt(2026, 9, 17).unwrap(), &[]).unwrap();
+        let evidence = collect_codex(&source, NaiveDate::from_ymd_opt(2026, 9, 17).unwrap(), &[])
+            .await
+            .unwrap();
         assert_eq!(evidence.len(), 1);
         assert_eq!(evidence[0].summary, "已完成自动采集功能");
         assert!(!evidence[0].summary.contains("用户提示"));
         assert_eq!(evidence[0].source_key, "codex:session-1:1789610520000");
+        assert_eq!(evidence[0].metadata["source"], "jsonl");
+        assert_eq!(evidence[0].metadata["session_id"], "session-1");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3869,7 +5003,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn codex_filters_automated_and_guardian_review_sessions() {
+    async fn codex_filters_subagent_and_guardian_review_but_keeps_automation() {
         let root = test_directory("codex-filter");
         let sessions = root.join("sessions/2026/12/28");
         fs::create_dir_all(&sessions).unwrap();
@@ -3897,14 +5031,38 @@ mod tests {
         )
         .unwrap();
 
-        // 3. scheduled_task_setup session (should be ignored)
+        // 3. subagent session_meta.payload.source (should be ignored)
+        let subagent = [
+            json!({"timestamp":"2026-12-28T00:07:00Z","type":"session_meta","payload":{"id":"sub-1","cwd":"/ws","source":{"subagent":{"thread_spawn":{"parent_thread_id":"p-1"}}}}}),
+            json!({"timestamp":"2026-12-28T00:07:10Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"subagent output"}}),
+        ];
+        fs::write(
+            sessions.join("subagent.jsonl"),
+            subagent.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"),
+        )
+        .unwrap();
+
+        // 4. scheduled_task_setup session (should be KEPT)
         let scheduled = [
-            json!({"timestamp":"2026-12-28T00:10:00Z","type":"event_msg","payload":{"type":"task_started","turn_attribution":{"turn_trigger":"scheduled_task_setup"}}}),
-            json!({"timestamp":"2026-12-28T00:10:10Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"heartbeat ok"}}),
+            json!({"timestamp":"2026-12-28T00:10:00Z","type":"session_meta","payload":{"id":"auto-1","cwd":"/ws"}}),
+            json!({"timestamp":"2026-12-28T00:10:01Z","type":"event_msg","payload":{"type":"task_started","turn_attribution":{"turn_trigger":"scheduled_task_setup"}}}),
+            json!({"timestamp":"2026-12-28T00:10:10Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"定时巡检完成"}}),
         ];
         fs::write(
             sessions.join("scheduled.jsonl"),
             scheduled.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"),
+        )
+        .unwrap();
+
+        // 5. automation_heartbeat_scheduled session (should be KEPT)
+        let heartbeat = [
+            json!({"timestamp":"2026-12-28T00:20:00Z","type":"session_meta","payload":{"id":"auto-2","cwd":"/ws"}}),
+            json!({"timestamp":"2026-12-28T00:20:01Z","type":"event_msg","payload":{"type":"task_started","turn_attribution":{"turn_trigger":"automation_heartbeat_scheduled"}}}),
+            json!({"timestamp":"2026-12-28T00:20:10Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"自动化日报汇总完成"}}),
+        ];
+        fs::write(
+            sessions.join("heartbeat.jsonl"),
+            heartbeat.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"),
         )
         .unwrap();
 
@@ -3922,13 +5080,806 @@ mod tests {
         };
 
         let day = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
-        let evidence = collect_codex(&source, day, &[]).unwrap();
-        assert!(evidence.is_empty());
+        let evidence = collect_codex(&source, day, &[]).await.unwrap();
+        assert_eq!(evidence.len(), 2);
+        let ids: HashSet<&str> = evidence
+            .iter()
+            .filter_map(|e| e.metadata.get("session_id").and_then(Value::as_str))
+            .collect();
+        assert!(ids.contains("auto-1"));
+        assert!(ids.contains("auto-2"));
+        assert!(!ids.contains("g-1"));
+        assert!(!ids.contains("sub-1"));
 
         let (dur_sec, count) = compute_codex_duration(&root, day, day).await;
-        assert_eq!(dur_sec, 0);
-        assert_eq!(count, 0);
+        assert!(dur_sec > 0);
+        assert_eq!(count, 2);
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn codex_collects_sqlite_turns_filters_subagents_and_dedups_jsonl() {
+        let root = test_directory("codex-sqlite");
+        let codex_home = root.join(".codex");
+        let sessions_dir = codex_home.join("sessions/2026/12/28");
+        let project_dir = root.join("my-repo");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        fs::create_dir_all(&project_dir).unwrap();
+
+        // Only SQLite DBs exist initially -> validate_source & default_source_candidates must accept
+        let state_db = codex_home.join("state_5.sqlite");
+        let s_opts = SqliteConnectOptions::new()
+            .filename(&state_db)
+            .create_if_missing(true);
+        let mut s_conn = SqliteConnection::connect_with(&s_opts).await.unwrap();
+        sqlx::query(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                source TEXT,
+                cwd TEXT,
+                title TEXT,
+                name TEXT,
+                model TEXT,
+                agent_role TEXT,
+                attached_thread_parent_id TEXT
+            )",
+        )
+        .execute(&mut s_conn)
+        .await
+        .unwrap();
+
+        // Top-level thread
+        sqlx::query(
+            "INSERT INTO threads (id, source, cwd, title, name, model, agent_role, attached_thread_parent_id)
+             VALUES ('t-main', 'vscode', ?, '不应使用用户标题', '升级采集器', 'gpt-5', NULL, NULL)",
+        )
+        .bind(project_dir.to_string_lossy().to_string())
+        .execute(&mut s_conn)
+        .await
+        .unwrap();
+        // Subagent (guardian)
+        sqlx::query(
+            "INSERT INTO threads (id, source, cwd, name, model)
+             VALUES ('t-guard', '{\"subagent\":{\"other\":\"guardian\"}}', ?, 'Guardian', 'gpt-5')",
+        )
+        .bind(project_dir.to_string_lossy().to_string())
+        .execute(&mut s_conn)
+        .await
+        .unwrap();
+        // Subagent (thread_spawn)
+        sqlx::query(
+            "INSERT INTO threads (id, source, cwd, name, model, attached_thread_parent_id)
+             VALUES ('t-spawn', '{\"subagent\":{\"thread_spawn\":{\"parent\":\"t-main\"}}}', ?, 'Worker', 'gpt-5', 't-main')",
+        )
+        .bind(project_dir.to_string_lossy().to_string())
+        .execute(&mut s_conn)
+        .await
+        .unwrap();
+        // Auto-review model
+        sqlx::query(
+            "INSERT INTO threads (id, source, cwd, name, model)
+             VALUES ('t-review', 'cli', ?, 'AutoReview', 'codex-auto-review')",
+        )
+        .bind(project_dir.to_string_lossy().to_string())
+        .execute(&mut s_conn)
+        .await
+        .unwrap();
+        // Agent role thread
+        sqlx::query(
+            "INSERT INTO threads (id, source, cwd, name, model, agent_role)
+             VALUES ('t-role', 'cli', ?, 'Reviewer', 'gpt-5', 'reviewer')",
+        )
+        .bind(project_dir.to_string_lossy().to_string())
+        .execute(&mut s_conn)
+        .await
+        .unwrap();
+        s_conn.close().await.unwrap();
+
+        let history_db = codex_home.join("thread_history_1.sqlite");
+        let h_opts = SqliteConnectOptions::new()
+            .filename(&history_db)
+            .create_if_missing(true);
+        let mut h_conn = SqliteConnection::connect_with(&h_opts).await.unwrap();
+        sqlx::query(
+            "CREATE TABLE thread_turns (
+                thread_id TEXT NOT NULL,
+                turn_id TEXT NOT NULL,
+                rollout_ordinal INTEGER,
+                status TEXT,
+                started_at INTEGER,
+                completed_at INTEGER,
+                duration_ms INTEGER,
+                final_agent_item_id TEXT,
+                PRIMARY KEY (thread_id, turn_id)
+            )",
+        )
+        .execute(&mut h_conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE thread_items (
+                thread_id TEXT NOT NULL,
+                turn_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                rollout_ordinal INTEGER,
+                created_at_ms INTEGER,
+                item_type TEXT,
+                item_json TEXT,
+                PRIMARY KEY (thread_id, turn_id, item_id)
+            )",
+        )
+        .execute(&mut h_conn)
+        .await
+        .unwrap();
+
+        let t1_start = Shanghai
+            .with_ymd_and_hms(2026, 12, 28, 10, 0, 0)
+            .single()
+            .unwrap();
+        let t1_end = Shanghai
+            .with_ymd_and_hms(2026, 12, 28, 10, 5, 0)
+            .single()
+            .unwrap();
+        let t2_start = Shanghai
+            .with_ymd_and_hms(2026, 12, 28, 11, 0, 0)
+            .single()
+            .unwrap();
+        let t2_end = Shanghai
+            .with_ymd_and_hms(2026, 12, 28, 11, 10, 0)
+            .single()
+            .unwrap();
+        let next_day = Shanghai
+            .with_ymd_and_hms(2026, 12, 29, 9, 0, 0)
+            .single()
+            .unwrap();
+
+        // Turn 1 (seconds timestamps, final_agent_item_id points to agentMessage)
+        sqlx::query(
+            "INSERT INTO thread_turns VALUES ('t-main', 'turn-1', 1, 'completed', ?, ?, 300000, 'item-final')",
+        )
+        .bind(t1_start.timestamp())
+        .bind(t1_end.timestamp())
+        .execute(&mut h_conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO thread_items VALUES ('t-main', 'turn-1', 'item-u1', 1, ?, 'userMessage', ?)",
+        )
+        .bind(t1_start.timestamp_millis())
+        .bind(json!({"text": "绝不应采集的用户消息"}).to_string())
+        .execute(&mut h_conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO thread_items VALUES ('t-main', 'turn-1', 'item-final', 2, ?, 'agentMessage', ?)",
+        )
+        .bind(t1_end.timestamp_millis())
+        .bind(json!({"text": "完成 SQLite 索引扫描"}).to_string())
+        .execute(&mut h_conn)
+        .await
+        .unwrap();
+
+        // Turn 2 (ms timestamps, NULL final_agent_item_id -> fallback to last agentMessage)
+        sqlx::query(
+            "INSERT INTO thread_turns VALUES ('t-main', 'turn-2', 2, 'completed', ?, ?, 600000, NULL)",
+        )
+        .bind(t2_start.timestamp_millis())
+        .bind(t2_end.timestamp_millis())
+        .execute(&mut h_conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO thread_items VALUES ('t-main', 'turn-2', 'item-a1', 1, ?, 'agentMessage', ?)",
+        )
+        .bind(t2_start.timestamp_millis())
+        .bind(json!({"text": "中间答复"}).to_string())
+        .execute(&mut h_conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO thread_items VALUES ('t-main', 'turn-2', 'item-a2', 3, ?, 'agentMessage', ?)",
+        )
+        .bind(t2_end.timestamp_millis())
+        .bind(json!({"text": "最终完成去重逻辑"}).to_string())
+        .execute(&mut h_conn)
+        .await
+        .unwrap();
+
+        // Failed turn (should be skipped)
+        sqlx::query(
+            "INSERT INTO thread_turns VALUES ('t-main', 'turn-fail', 3, 'failed', ?, ?, 1000, NULL)",
+        )
+        .bind(t2_end.timestamp())
+        .bind(t2_end.timestamp() + 1)
+        .execute(&mut h_conn)
+        .await
+        .unwrap();
+
+        // Next day turn (should be skipped for 2026-12-28)
+        sqlx::query(
+            "INSERT INTO thread_turns VALUES ('t-main', 'turn-next', 4, 'completed', ?, ?, 1000, 'item-n1')",
+        )
+        .bind(next_day.timestamp())
+        .bind(next_day.timestamp() + 10)
+        .execute(&mut h_conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO thread_items VALUES ('t-main', 'turn-next', 'item-n1', 1, ?, 'agentMessage', ?)",
+        )
+        .bind(next_day.timestamp_millis())
+        .bind(json!({"text": "次日任务"}).to_string())
+        .execute(&mut h_conn)
+        .await
+        .unwrap();
+
+        // Subagent turns (all should be skipped)
+        for (tid, item_id) in [
+            ("t-guard", "ig"),
+            ("t-spawn", "is"),
+            ("t-review", "ir"),
+            ("t-role", "io"),
+        ] {
+            sqlx::query(
+                "INSERT INTO thread_turns VALUES (?, 'turn-sub', 1, 'completed', ?, ?, 1000, ?)",
+            )
+            .bind(tid)
+            .bind(t1_start.timestamp())
+            .bind(t1_end.timestamp())
+            .bind(item_id)
+            .execute(&mut h_conn)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO thread_items VALUES (?, 'turn-sub', ?, 1, ?, 'agentMessage', ?)",
+            )
+            .bind(tid)
+            .bind(item_id)
+            .bind(t1_end.timestamp_millis())
+            .bind(json!({"text": "subagent noise"}).to_string())
+            .execute(&mut h_conn)
+            .await
+            .unwrap();
+        }
+        h_conn.close().await.unwrap();
+
+        // Duplicate JSONL for t-main (must NOT double-collect)
+        let dup_jsonl = [
+            json!({"timestamp":"2026-12-28T02:00:00Z","type":"session_meta","payload":{"id":"t-main","cwd":project_dir.to_string_lossy()}}),
+            json!({"timestamp":"2026-12-28T02:05:00Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"JSONL 重复内容"}}),
+        ];
+        fs::write(
+            sessions_dir.join("dup.jsonl"),
+            dup_jsonl.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"),
+        )
+        .unwrap();
+
+        // Legacy JSONL-only thread (MUST be collected as fallback)
+        let legacy_jsonl = [
+            json!({"timestamp":"2026-12-28T04:00:00Z","type":"session_meta","payload":{"id":"t-legacy","cwd":project_dir.to_string_lossy()}}),
+            json!({"timestamp":"2026-12-28T04:05:00Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"旧版 JSONL 降级采集成功"}}),
+        ];
+        fs::write(
+            sessions_dir.join("legacy.jsonl"),
+            legacy_jsonl.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"),
+        )
+        .unwrap();
+
+        // Validate source discovery
+        validate_source("codex", &codex_home.to_string_lossy())
+            .await
+            .unwrap();
+        let candidates = default_source_candidates(&root);
+        assert!(candidates.iter().any(|c| c.source_type == "codex"));
+
+        let source = ActivitySource {
+            id: 40,
+            source_type: "codex".into(),
+            path: codex_home.to_string_lossy().to_string(),
+            display_name: "Codex".into(),
+            enabled: true,
+            discovered: false,
+            last_scanned_at: None,
+            last_error: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let day = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        let evidence = collect_codex(&source, day, &[(project_dir.clone(), "MyRepo".into())])
+            .await
+            .unwrap();
+        assert_eq!(evidence.len(), 3);
+
+        let e1 = evidence
+            .iter()
+            .find(|e| e.source_key == "codex:t-main:turn-1")
+            .unwrap();
+        assert_eq!(e1.project, "MyRepo");
+        assert_eq!(e1.summary, "升级采集器：完成 SQLite 索引扫描");
+        assert_eq!(e1.metadata["source"], "sqlite");
+        assert_eq!(e1.metadata["session_id"], "t-main");
+        assert_eq!(e1.metadata["turn_id"], "turn-1");
+        assert_eq!(e1.metadata["duration_ms"], 300000);
+
+        let e2 = evidence
+            .iter()
+            .find(|e| e.source_key == "codex:t-main:turn-2")
+            .unwrap();
+        assert_eq!(e2.summary, "升级采集器：最终完成去重逻辑");
+        assert_eq!(e2.metadata["source"], "sqlite");
+
+        let e3 = evidence
+            .iter()
+            .find(|e| e.metadata["session_id"] == "t-legacy")
+            .unwrap();
+        assert_eq!(e3.summary, "旧版 JSONL 降级采集成功");
+        assert_eq!(e3.metadata["source"], "jsonl");
+
+        assert!(evidence.iter().all(|e| !e.summary.contains("JSONL 重复内容")));
+        assert!(evidence.iter().all(|e| !e.summary.contains("绝不应采集")));
+        assert!(evidence.iter().all(|e| !e.summary.contains("subagent noise")));
+
+        // Verify duration & unique sessions
+        let (dur_sec, detected_sessions) = compute_codex_duration(&codex_home, day, day).await;
+        assert!(dur_sec >= 15 * 60);
+        assert_eq!(detected_sessions, 3); // 3 clusters (> 15m apart): 10:00, 11:00, 12:00
+
+        // Verify compute_agent_breakdown counts unique session_id from activity_evidence
+        let database = Database::open_for_test(root.join("db"), None)
+            .await
+            .unwrap();
+        let now = now_string();
+        let src_id = sqlx::query(
+            "INSERT INTO activity_sources(source_type, path, display_name, enabled, discovered, created_at, updated_at) VALUES('codex', '/nonexistent/codex-empty', 'Codex', 1, 0, ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&database.pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        for (key, sid) in [
+            ("codex:t-main:turn-1", "t-main"),
+            ("codex:t-main:turn-2", "t-main"),
+            ("codex:t-legacy:1", "t-legacy"),
+        ] {
+            sqlx::query(
+                "INSERT INTO activity_evidence(activity_date, source_id, source_type, source_key, project, summary, occurred_at, metadata_json, created_at, updated_at) VALUES('2026-12-28', ?, 'codex', ?, 'MyRepo', 'done', '2026-12-28T02:00:00Z', ?, ?, ?)",
+            )
+            .bind(src_id)
+            .bind(key)
+            .bind(json!({"session_id": sid}).to_string())
+            .bind(&now)
+            .bind(&now)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        }
+        let breakdown = compute_agent_breakdown(&database.pool, day, day).await;
+        assert_eq!(breakdown.len(), 1);
+        assert_eq!(breakdown[0].agent, "Codex");
+        assert_eq!(breakdown[0].session_count, 2); // 2 unique session_ids, not 3 turns!
+
+        database.pool.close().await;
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn antigravity_collects_transcript_turns_across_days_and_filters_pollution() {
+        let root = test_directory("antigravity");
+        let ag_home = root.join(".gemini/antigravity");
+        let brain_dir = ag_home.join("brain");
+        let project_dir = PathBuf::from("/Users/dev/worklog-proj");
+        fs::create_dir_all(&brain_dir).unwrap();
+
+        let project_uri = url::Url::from_directory_path(&project_dir)
+            .unwrap()
+            .to_string();
+
+        let db_path = ag_home.join("conversation_summaries.db");
+        let opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
+        sqlx::query(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                step_count INTEGER,
+                last_modified_time DATETIME,
+                last_user_input_time DATETIME,
+                workspace_uris TEXT,
+                status TEXT,
+                source TEXT,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER,
+                killed NUMERIC,
+                app_data_dir TEXT
+            )",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+        let insert = |cid: &'static str,
+                      title: &'static str,
+                      steps: i64,
+                      lm: &'static str,
+                      lu: &'static str,
+                      ws: String,
+                      status: &'static str,
+                      source: &'static str,
+                      parent: &'static str,
+                      depth: i64,
+                      killed: i64,
+                      app_dir: &'static str| {
+            (cid, title, steps, lm, lu, ws, status, source, parent, depth, killed, app_dir)
+        };
+        let rows = vec![
+            // 1. Valid multi-day conversation (space-separated UTC datetime format)
+            insert(
+                "cid-main",
+                "Antigravity 扫描器",
+                10,
+                "2027-01-02 03:00:00.123456+00:00",
+                "2027-01-02 02:50:00.000000+00:00",
+                json!([project_uri]).to_string(),
+                "CASCADE_RUN_STATUS_IDLE",
+                "",
+                "",
+                0,
+                0,
+                "antigravity",
+            ),
+            // 2. Valid CLI session in real project dir (should be KEPT)
+            insert(
+                "cid-cli-ok",
+                "正常 CLI 开发",
+                4,
+                "2027-01-01 06:00:00.000000+00:00",
+                "2027-01-01 05:50:00.000000+00:00",
+                json!([project_uri]).to_string(),
+                "CASCADE_RUN_STATUS_IDLE",
+                "CORTEX_TRAJECTORY_SOURCE_CLI",
+                "",
+                0,
+                0,
+                "antigravity-cli",
+            ),
+            // 3. Fallback session without transcript (IDLE + non-empty title)
+            insert(
+                "cid-fallback",
+                "无日志降级任务",
+                3,
+                "2027-01-01 08:30:00.845919+00:00",
+                "2027-01-01 08:20:00.000000+00:00",
+                json!([project_uri]).to_string(),
+                "CASCADE_RUN_STATUS_IDLE",
+                "",
+                "",
+                0,
+                0,
+                "antigravity",
+            ),
+            // 4. Subagent (parent_conversation_id != '')
+            insert(
+                "cid-sub-parent",
+                "子会话1",
+                5,
+                "2027-01-01 07:00:00+00:00",
+                "2027-01-01 07:00:00+00:00",
+                json!([project_uri]).to_string(),
+                "CASCADE_RUN_STATUS_IDLE",
+                "",
+                "cid-main",
+                0,
+                0,
+                "antigravity",
+            ),
+            // 5. Subagent (nesting_depth > 0)
+            insert(
+                "cid-sub-depth",
+                "子会话2",
+                5,
+                "2027-01-01 07:00:00+00:00",
+                "2027-01-01 07:00:00+00:00",
+                json!([project_uri]).to_string(),
+                "CASCADE_RUN_STATUS_IDLE",
+                "",
+                "",
+                1,
+                0,
+                "antigravity",
+            ),
+            // 6. Killed session
+            insert(
+                "cid-killed",
+                "已终止会话",
+                5,
+                "2027-01-01 07:00:00+00:00",
+                "2027-01-01 07:00:00+00:00",
+                json!([project_uri]).to_string(),
+                "CASCADE_RUN_STATUS_IDLE",
+                "",
+                "",
+                0,
+                1,
+                "antigravity",
+            ),
+            // 7. Zero step count
+            insert(
+                "cid-zero",
+                "空步数会话",
+                0,
+                "2027-01-01 07:00:00+00:00",
+                "2027-01-01 07:00:00+00:00",
+                json!([project_uri]).to_string(),
+                "CASCADE_RUN_STATUS_IDLE",
+                "",
+                "",
+                0,
+                0,
+                "antigravity",
+            ),
+            // 8. CLI pollution: .xcli/tasks
+            insert(
+                "cid-cli-xcli",
+                "xcli task",
+                3,
+                "2027-01-01 07:00:00+00:00",
+                "2027-01-01 07:00:00+00:00",
+                json!(["file:///Users/me/.xcli/tasks/abc"]).to_string(),
+                "CASCADE_RUN_STATUS_IDLE",
+                "CORTEX_TRAJECTORY_SOURCE_CLI",
+                "",
+                0,
+                0,
+                "antigravity-cli",
+            ),
+            // 9. CLI pollution: /tmp/
+            insert(
+                "cid-cli-tmp",
+                "tmp task",
+                3,
+                "2027-01-01 07:00:00+00:00",
+                "2027-01-01 07:00:00+00:00",
+                json!(["file:///tmp/scratch-repo"]).to_string(),
+                "CASCADE_RUN_STATUS_IDLE",
+                "",
+                "",
+                0,
+                0,
+                "antigravity-cli",
+            ),
+            // 10. CLI pollution: /var/folders/
+            insert(
+                "cid-cli-var",
+                "var task",
+                3,
+                "2027-01-01 07:00:00+00:00",
+                "2027-01-01 07:00:00+00:00",
+                json!(["file:///var/folders/xx/temp"]).to_string(),
+                "CASCADE_RUN_STATUS_IDLE",
+                "CORTEX_TRAJECTORY_SOURCE_CLI",
+                "",
+                0,
+                0,
+                "antigravity",
+            ),
+            // 11. CLI pollution: AppData/Local/Temp
+            insert(
+                "cid-cli-win",
+                "win temp task",
+                3,
+                "2027-01-01 07:00:00+00:00",
+                "2027-01-01 07:00:00+00:00",
+                json!(["C:\\Users\\me\\AppData\\Local\\Temp\\work"]).to_string(),
+                "CASCADE_RUN_STATUS_IDLE",
+                "CORTEX_TRAJECTORY_SOURCE_CLI",
+                "",
+                0,
+                0,
+                "antigravity-cli",
+            ),
+            // 12. CLI pollution: empty shell (empty title + empty workspace_uris)
+            insert(
+                "cid-cli-empty",
+                "",
+                3,
+                "2027-01-01 07:00:00+00:00",
+                "2027-01-01 07:00:00+00:00",
+                "[]".to_string(),
+                "CASCADE_RUN_STATUS_IDLE",
+                "CORTEX_TRAJECTORY_SOURCE_CLI",
+                "",
+                0,
+                0,
+                "antigravity-cli",
+            ),
+        ];
+
+        for (cid, title, steps, lm, lu, ws, status, source, parent, depth, killed, app_dir) in rows
+        {
+            sqlx::query(
+                "INSERT INTO conversation_summaries VALUES (?, ?, 'should not read preview', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(cid)
+            .bind(title)
+            .bind(steps)
+            .bind(lm)
+            .bind(lu)
+            .bind(ws)
+            .bind(status)
+            .bind(source)
+            .bind(parent)
+            .bind(depth)
+            .bind(killed)
+            .bind(app_dir)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        conn.close().await.unwrap();
+
+        // Write transcript for cid-main spanning 2027-01-01 and 2027-01-02
+        let main_log_dir = brain_dir.join("cid-main/.system_generated/logs");
+        fs::create_dir_all(&main_log_dir).unwrap();
+        let main_transcript = [
+            // Turn 1 on 2027-01-01
+            json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2027-01-01T02:00:00Z","content":"机密用户提示1"}),
+            json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2027-01-01T02:01:00Z","content":"中间工具调用","tool_calls":[{"name":"read_file"}]}),
+            json!({"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2027-01-01T02:02:00Z","content":"第一轮临时答复"}),
+            json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2027-01-01T02:03:00Z","content":"完成第一轮设计"}),
+            // Turn 2 on 2027-01-01 (with incomplete response ignored)
+            json!({"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2027-01-01T04:00:00Z","content":"机密用户提示2"}),
+            json!({"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","created_at":"2027-01-01T04:01:00Z","content":"未完成响应"}),
+            json!({"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2027-01-01T04:05:00Z","content":"完成第二轮实现"}),
+            // Turn 3 on 2027-01-02
+            json!({"step_index":7,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2027-01-02T02:50:00Z","content":"机密用户提示3"}),
+            json!({"step_index":8,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2027-01-02T03:00:00Z","content":"完成次日验收"}),
+        ];
+        fs::write(
+            main_log_dir.join("transcript.jsonl"),
+            main_transcript
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+
+        // Validate registration & discovery
+        validate_source("antigravity", &ag_home.to_string_lossy())
+            .await
+            .unwrap();
+        let candidates = default_source_candidates(&root);
+        assert!(candidates.iter().any(|c| c.source_type == "antigravity"));
+
+        let source = ActivitySource {
+            id: 50,
+            source_type: "antigravity".into(),
+            path: ag_home.to_string_lossy().to_string(),
+            display_name: "Antigravity".into(),
+            enabled: true,
+            discovered: false,
+            last_scanned_at: None,
+            last_error: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let day1 = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let day2 = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let ws = vec![(project_dir.clone(), "Worklog".into())];
+
+        let ev_day1 = collect_antigravity(&source, day1, &ws).await.unwrap();
+        assert_eq!(ev_day1.len(), 4); // cid-main turn1, cid-main turn2, cid-cli-ok (fallback), cid-fallback (fallback)
+
+        let m1 = ev_day1
+            .iter()
+            .find(|e| e.source_key == "antigravity:cid-main:3")
+            .unwrap();
+        assert_eq!(m1.project, "Worklog");
+        assert_eq!(m1.summary, "Antigravity 扫描器：完成第一轮设计");
+        assert_eq!(m1.metadata["source"], "transcript");
+        assert_eq!(m1.metadata["session_id"], "cid-main");
+        assert_eq!(m1.metadata["step_index"], 3);
+
+        let m2 = ev_day1
+            .iter()
+            .find(|e| e.source_key == "antigravity:cid-main:6")
+            .unwrap();
+        assert_eq!(m2.summary, "Antigravity 扫描器：完成第二轮实现");
+
+        let cli_ok = ev_day1
+            .iter()
+            .find(|e| e.source_key == "antigravity:cid-cli-ok")
+            .unwrap();
+        assert_eq!(cli_ok.metadata["source"], "summary_db");
+        assert_eq!(cli_ok.summary, "正常 CLI 开发");
+
+        let fb = ev_day1
+            .iter()
+            .find(|e| e.source_key == "antigravity:cid-fallback")
+            .unwrap();
+        assert_eq!(fb.metadata["source"], "summary_db");
+        assert_eq!(fb.summary, "无日志降级任务");
+
+        // Ensure no leaked USER_INPUT or polluted sessions
+        for e in &ev_day1 {
+            assert!(!e.summary.contains("机密用户提示"));
+            assert!(!e.summary.contains("中间工具调用"));
+            assert!(!e.summary.contains("未完成响应"));
+            assert!(!e.summary.contains("第一轮临时答复"));
+            assert!(!e.summary.contains("子会话"));
+            assert!(!e.summary.contains("已终止"));
+            assert!(!e.summary.contains("xcli task"));
+            assert!(!e.summary.contains("tmp task"));
+            assert!(!e.summary.contains("var task"));
+            assert!(!e.summary.contains("win temp task"));
+        }
+
+        // Day 2 only gets turn 3 of cid-main
+        let ev_day2 = collect_antigravity(&source, day2, &ws).await.unwrap();
+        assert_eq!(ev_day2.len(), 1);
+        assert_eq!(ev_day2[0].source_key, "antigravity:cid-main:8");
+        assert_eq!(ev_day2[0].summary, "Antigravity 扫描器：完成次日验收");
+
+        // Duration stats across day1..day2
+        let (dur_sec, sessions) = compute_antigravity_duration(&ag_home, day1, day2).await;
+        assert!(dur_sec > 0);
+        assert_eq!(sessions, 5); // 5 clusters (>15m apart): main t1, main t2, cli-ok, fallback, main t3
+
+        // Verify compute_agent_breakdown strict enabled=1 and unique session_id count
+        let database = Database::open_for_test(root.join("db"), None)
+            .await
+            .unwrap();
+        let now = now_string();
+        // Disabled source -> must not appear
+        let src_id = sqlx::query(
+            "INSERT INTO activity_sources(source_type, path, display_name, enabled, discovered, created_at, updated_at) VALUES('antigravity', '/nonexistent/ag-empty', 'Antigravity', 0, 0, ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&database.pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        assert!(compute_agent_breakdown(&database.pool, day1, day2)
+            .await
+            .is_empty());
+
+        // Enable source and insert 3 evidence rows representing 2 unique sessions
+        sqlx::query("UPDATE activity_sources SET enabled=1 WHERE id=?")
+            .bind(src_id)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        for (key, sid) in [
+            ("antigravity:cid-main:3", "cid-main"),
+            ("antigravity:cid-main:6", "cid-main"),
+            ("antigravity:cid-fallback", "cid-fallback"),
+        ] {
+            sqlx::query(
+                "INSERT INTO activity_evidence(activity_date, source_id, source_type, source_key, project, summary, occurred_at, metadata_json, created_at, updated_at) VALUES('2027-01-01', ?, 'antigravity', ?, 'Worklog', 'done', '2027-01-01T02:03:00Z', ?, ?, ?)",
+            )
+            .bind(src_id)
+            .bind(key)
+            .bind(json!({"session_id": sid}).to_string())
+            .bind(&now)
+            .bind(&now)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        }
+        let breakdown = compute_agent_breakdown(&database.pool, day1, day2).await;
+        assert_eq!(breakdown.len(), 1);
+        assert_eq!(breakdown[0].agent, "Antigravity");
+        assert_eq!(breakdown[0].session_count, 2);
+
+        database.pool.close().await;
         let _ = fs::remove_dir_all(root);
     }
 }

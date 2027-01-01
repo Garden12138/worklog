@@ -302,7 +302,7 @@ export function OverviewPage(props: {
           <span className="kpi-sub">
             {summary?.agent_stats?.length
               ? summary.agent_stats.map((a) => `${a.agent} ${a.formatted_duration}`).join(" · ")
-              : "Codex / Cursor 会话自动统计"}
+              : "Codex / Cursor / Antigravity 会话自动统计"}
           </span>
         </div>
       </section>
@@ -645,6 +645,8 @@ export function OverviewPage(props: {
                   ? "cursor"
                   : lower.includes("codex")
                   ? "codex"
+                  : lower.includes("antigravity")
+                  ? "antigravity"
                   : "agent-default";
                 return (
                   <div className="agent-stat-row" key={s.agent}>

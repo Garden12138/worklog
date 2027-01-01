@@ -60,7 +60,7 @@ function createEmptyForm(dateStr?: string): LogFormState {
 }
 
 function sourceTypeLabel(sourceType: string) {
-  return { git: "Git 提交", codex: "Codex", cursor: "Cursor" }[sourceType] ?? sourceType;
+  return { git: "Git 提交", codex: "Codex", cursor: "Cursor", antigravity: "Antigravity" }[sourceType] ?? sourceType;
 }
 
 export function WorkLogsPage(props: {
